@@ -1,0 +1,9 @@
+{
+  "projects": [
+    {
+      "name": "my-app",
+      "path": "~/Projects/my-app",
+      "dev_cmd": "npm run dev"
+    }
+  ]
+}

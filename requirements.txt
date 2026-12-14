@@ -1,0 +1,12 @@
+google-genai>=1.0.0
+vosk>=0.3.45
+onnxruntime>=1.16.0
+sounddevice>=0.4.6
+numpy>=1.24.0
+httpx>=0.25.0
+Pillow>=10.0.0; sys_platform == "win32"
+pygetwindow>=0.0.9; sys_platform == "win32"
+pyautogui>=0.9.54; sys_platform == "win32"
+pycaw>=20230407; sys_platform == "win32"
+comtypes>=1.2.0; sys_platform == "win32"
+pywin32>=306; sys_platform == "win32"

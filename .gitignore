@@ -1,0 +1,9 @@
+.env
+*.env
+models/
+history.json
+projects.json
+__pycache__/
+*.pyc
+.venv/
+venv/
