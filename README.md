@@ -5,38 +5,49 @@
 ![Gemini Live](https://img.shields.io/badge/Powered%20by-Gemini%20Live%20API-4285F4?style=flat-square&logo=google&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
 
-Talk to your laptop naturally like a phone call—in English, Hindi, or Hinglish—for **$0 / ₹0** using Google AI Studio's free Gemini Live Native Audio API, an offline low-CPU wake word (**"Hey Aurelius"**), and safe local desktop controls.
+Talk to your PC naturally like a phone call—in **English, Hindi, or Hinglish**—for **$0 / ₹0** using Google's free Gemini Live Native Audio API, an **offline low-CPU wake word** (`"Hey Aurelius"` / `"Hi Aurelius"`), and safe local desktop controls for **Linux & Windows**.
+
+---
+
+## How It Works
+1. **100% Offline Wake Word (~4% idle CPU):** Local `Silero VAD` + `Vosk` listens privately on your device—zero audio is sent to the cloud until you say **"Hey Aurelius"**.
+2. **Real-Time Voice Conversation:** Connects to Google Gemini Live Native Audio for sub-second, interruptible voice responses in natural voices (`Puck`, `Aoede`, etc.) with rolling cross-session memory.
+3. **Safe Local Actions:** Translates Hinglish/English requests into whitelisted desktop controls—never arbitrary shell execution.
 
 ---
 
 ## Features
-- **Offline, Low-CPU Wake Word (~4% idle CPU):** Single-threaded `Silero VAD` + `Vosk` locally—never streams room audio to the cloud until you say **"Hey Aurelius"**.
-- **Real-Time Native Audio:** Sub-second replies with natural voices (`Puck`, `Aoede`, etc.), interruptible on headphones, and rolling conversation memory across sessions.
-- **Dynamic App, UI & File Control:** Launches or closes any installed desktop app, terminal, or PWA (*Chrome, VS Code, YouTube, WhatsApp, LocalSend, PowerShell/Terminal, Files, etc.*), searches inside open apps, clicks UI buttons/tabs (Windows UIA & Linux AT-SPI2), and manages local files/folders (`Downloads`, `Desktop`, `Documents`).
-- **LocalSend LAN Transfer:** Discovers nearby phones/PCs on the same Wi-Fi and sends your latest file, chosen file, or clipboard text directly via LocalSend.
-- **Smart YouTube, Browser & Media Control:** Reuses a single browser tab, searches YouTube, plays videos by query or a creator's **true latest upload** via official YouTube channel RSS, and supports theater/cinema mode plus cross-app media controls (YouTube, Chrome, Firefox, VLC, Celluloid, MPV).
-- **Split-Screen & System Control:** Tile two apps side-by-side, control volume, mute, brightness, power profiles, Bluetooth (Linux & Windows), Wi-Fi hotspot, auto-startup on boot, screen lock, sleep, hibernate, RAM/temperature health status, and clipboard/saved screenshots.
-- **Timers, Alarms, Voice Typing, Copied Links & Quick Notes:** Non-blocking timers/alarms with stop/snooze, clipboard `Ctrl+V` voice typing, clipboard URL opener, and local `./aurelius_data/notes.json` memory.
+- **Apps, Terminals & Window Management:** Open or close installed desktop apps, web apps/PWAs (*Chrome, VS Code, YouTube, WhatsApp, LocalSend, Files, cmd, PowerShell, Terminal*), list open windows (`list_open`), ask which duplicate window to close, and tile/split two apps side-by-side.
+- **UI Automation & In-App Search:** Inspect and click buttons, tabs, menus, or items inside open apps (**Windows UI Automation** & **Linux AT-SPI2**), search inside open apps (*Files, VS Code, Spotify, WhatsApp*), and search **Microsoft Store** on Windows.
+- **File & Folder Quick Actions:** List, search, read, create folders/text files, or open your newest download across `Downloads`, `Desktop`, `Documents`, `Pictures`, and `Videos`.
+- **LocalSend Wi-Fi Sharing:** Discover nearby phones/PCs running LocalSend on the same Wi-Fi and send files or clipboard text straight by voice.
+- **Smart YouTube, Browser & Media Control:** Reuse a single browser tab, search YouTube, jump to YouTube Home, play videos by name or fetch a creator's **true latest upload** via official channel RSS, toggle fullscreen / theater (cinema) mode, and seek/control YouTube, Chrome, Firefox, VLC, Celluloid, and MPV.
+- **Voice Typing & Smart Clipboard:** Type dictated text in **Roman/English script** directly at your cursor (`type_text`, including `\n` to press Enter in terminals), open copied `http/https` URLs, or read/explain/translate copied clipboard text on demand.
+- **Timers, Alarms, Spoken Reminders & Notes:** Set persistent countdown timers, 24-hour/Hinglish alarms (with voice *stop* / *snooze*), scheduled spoken reminders, and searchable local quick notes (`./aurelius_data/notes.json`).
+- **System, Hardware & Health Control:** Control volume, mute, brightness, power profiles, Bluetooth (Linux & Windows), Wi-Fi hotspot, boot auto-startup (`startup_on`/`off`), screenshots (clipboard + disk), lock screen, sleep, hibernate, and RAM/CPU temperature alerts.
 
 ---
 
 ## Example Voice Commands
 | Say `"Hey Aurelius"` then... | What happens |
 |---|---|
-| *"Open VS Code on the left and YouTube on the right"* | Auto-launches & snaps both windows side-by-side |
-| *"Play the latest video by CodeWithHarry"* | Resolves official channel RSS & plays newest upload |
-| *"Forward 2 minutes"* / *"Jump to 50%"* | Seeks dynamically inside YouTube |
-| *"Search shoes on Flipkart"* | Opens Flipkart search inside your existing Chrome tab |
-| *"Set a timer for 10 minutes"* / *"Kal subah 5 baje yaad dilana pizza laana hai"* | Schedules persistent timers, alarms, or spoken reminders |
-| *"Type karo: kal subah 9 baje meeting hai"* | Pastes clean dictated text at your active cursor |
-| *"Open copied link"* | Opens the `http/https` URL currently in your clipboard |
+| *"Open VS Code on the left and YouTube on the right"* | Auto-launches & snaps both apps side-by-side |
+| *"Kon kon se apps khule hain?"* | Lists currently open windows (`list_open`) |
+| *"Open PowerShell / terminal"* or *"Close Chrome"* | Opens terminals/apps or closes matching windows cleanly |
+| *"Play the latest video by CodeWithHarry"* | Resolves official channel RSS & plays the newest upload |
+| *"Cinema mode"* / *"Forward 2 minutes"* / *"Jump to 50%"* | Switches YouTube theater mode or seeks accurately |
+| *"Search shoes on Flipkart"* / *"Search inside Files"* | Searches web in one tab or searches inside an open app |
+| *"Click Install button in Store"* | Inspects UI elements (UIA / AT-SPI2) and clicks target button |
+| *"Downloads mein latest file open karo"* / *"Create folder Projects"* | Opens newest file or manages files/folders locally |
+| *"Send latest file via LocalSend"* / *"Send clipboard to phone"* | Discovers Wi-Fi devices and transfers files/text via LocalSend |
+| *"Type karo: git status and press enter"* | Pastes clean Roman-script text & presses Enter |
+| *"Open copied link"* / *"Clipboard mein kya copy hai?"* | Opens copied URLs or reads copied clipboard text aloud |
+| *"Set a 10 minute timer"* / *"Kal subah 5 baje yaad dilana..."* | Sets persistent timers, alarms, or spoken reminders |
 | *"Save note: buy SSD tomorrow"* / *"Mere notes dikhao"* | Saves/searches local notes in `./aurelius_data/notes.json` |
-| *"Take a screenshot"* / *"Save screenshot"* | Copies to clipboard (or saves to `Pictures/Screenshots`) |
+| *"Take a screenshot"* / *"Save screenshot"* | Copies screenshot to clipboard (or saves PNG to disk) |
 | *"Open my-app in VS Code"* / *"Git status of my-app"* | Opens a project from `projects.json` in VS Code or checks git status |
-| *"Downloads mein latest file open karo"* / *"Send latest file via LocalSend"* | Opens/manages local files or transfers files/text to nearby Wi-Fi devices |
-| *"Click Install button in Store"* / *"Search inside Files"* | Inspects/clicks UI elements (Windows UIA / Linux AT-SPI2) or searches inside open apps |
-| *"Volume 60%"* / *"Bluetooth on/off"* / *"Hotspot on"* / *"Sleep"* / *"Hibernate"* | Adjusts audio, Bluetooth, hotspot, auto-startup, locks, suspends, or hibernates PC |
-| *"Laptop ka temperature / RAM kitna hai?"* | Checks RAM usage, top RAM app, and CPU temperature (auto-warns if critical) |
+| *"Volume 60%"* / *"Bluetooth on/off"* / *"Hotspot on"* / *"Sleep"* / *"Hibernate"* | Adjusts audio, Bluetooth, hotspot, auto-startup, lock, sleep, or hibernate |
+| *"Laptop ka temperature / RAM kitna hai?"* | Checks RAM usage, top RAM app, and CPU temp (auto-warns if high) |
 
 ---
 
@@ -88,6 +99,7 @@ If automatic installation or wake-word fails on any PC:
 | `VOICE_NAME` | `Puck` | Gemini voice (`Puck`, `Aoede`, `Charon`, `Fenrir`, `Kore`) |
 | `INACTIVITY_TIMEOUT_SEC` | `30` | Seconds of silence before returning to standby |
 | `SCREENSHOT_SAVE` | `false` | Set `true` to also save screenshots to `Pictures/Screenshots` |
+| `GEMINI_LIVE_MODEL` | `gemini-2.5-flash-native-audio-preview-12-2025` | Gemini Live model ID |
 
 Optional: copy [`projects.example.json`](projects.example.json) to `projects.json` to add custom project folder shortcuts for `open_terminal`.
 
