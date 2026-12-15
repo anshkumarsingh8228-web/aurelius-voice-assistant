@@ -97,7 +97,7 @@ If automatic installation or wake-word fails on any PC:
 |---|---|---|
 | `GEMINI_API_KEY` | *(required)* | Your free Google AI Studio API key |
 | `VOICE_NAME` | `Puck` | Gemini voice (`Puck`, `Aoede`, `Charon`, `Fenrir`, `Kore`) |
-| `INACTIVITY_TIMEOUT_SEC` | `30` | Seconds of silence before returning to standby |
+| `INACTIVITY_TIMEOUT_SEC` | `90` | Seconds of silence before returning to standby |
 | `SCREENSHOT_SAVE` | `false` | Set `true` to also save screenshots to `Pictures/Screenshots` |
 | `GEMINI_LIVE_MODEL` | `gemini-2.5-flash-native-audio-preview-12-2025` | Gemini Live model ID |
 
