@@ -172,6 +172,26 @@ WantedBy=default.target
 EOF
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
+    APP_DIR="$HOME/.local/share/applications"
+    mkdir -p "$APP_DIR"
+    TOGGLE_CMD='bash -c '\''if systemctl --user is-active --quiet aurelius-voice.service; then systemctl --user stop aurelius-voice.service && command -v notify-send >/dev/null && notify-send -a Aurelius "Aurelius" "Stopped (OFF)"; else systemctl --user start aurelius-voice.service && command -v notify-send >/dev/null && notify-send -a Aurelius "Aurelius" "Started (ON) - Say Hey Aurelius"; fi'\'''
+    cat <<EOF > "$APP_DIR/aurelius-toggle.desktop"
+[Desktop Entry]
+Type=Application
+Name=Toggle Aurelius
+Comment=Turn Aurelius voice assistant ON or OFF
+Exec=$TOGGLE_CMD
+Icon=audio-input-microphone
+Terminal=false
+Categories=Utility;AudioVideo;
+EOF
+    chmod +x "$APP_DIR/aurelius-toggle.desktop"
+    if [ -d "$HOME/Desktop" ]; then
+        cp "$APP_DIR/aurelius-toggle.desktop" "$HOME/Desktop/Aurelius-Toggle.desktop"
+        chmod +x "$HOME/Desktop/Aurelius-Toggle.desktop"
+        gio set "$HOME/Desktop/Aurelius-Toggle.desktop" metadata::trusted true 2>/dev/null || true
+    fi
+
     systemctl --user import-environment DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS || true
     systemctl --user daemon-reload
     if grep -qE '^GEMINI_API_KEY=.+' "$DIR/.env"; then

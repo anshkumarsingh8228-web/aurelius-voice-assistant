@@ -77,7 +77,9 @@ Remove-Item "$env:TEMP\aurelius.zip" -Force
 Set-Location .\aurelius-voice-assistant-main
 powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
 ```
-*(Automatically finds or installs Python 3.12 via `winget` or `python.org`, sets up `.venv` and offline models, runs a mic/import self-test, enables Windows auto-startup, and starts Aurelius in the background.)*
+*(Automatically finds or installs Python 3.12 via `winget` or `python.org`, sets up `.venv` and offline models, runs a mic/import self-test, enables Windows auto-startup, creates a Desktop **Toggle Aurelius** shortcut, and starts Aurelius in the background.)*
+
+- **Manual ON/OFF Toggle:** Both installers create a **Toggle Aurelius** shortcut on your Desktop (or run `toggle_aurelius.bat` on Windows / `systemctl --user stop|start aurelius-voice.service` on Linux) to turn the background assistant ON or OFF anytime.
 
 ### 3. Troubleshooting & Manual Fallback
 If automatic installation or wake-word fails on any PC:

@@ -156,12 +156,18 @@ while (-not $hasKey) {
     }
 }
 
-Write-Host "==> Enabling automatic Windows startup..."
+Write-Host "==> Enabling automatic Windows startup & Desktop toggle shortcut..."
 try {
     & "$Dir\.venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'$Dir'); import platform_windows as pw; res = pw.startup_control('on'); assert res.get('ok'), res"
 } catch {
     Write-Host "  Warning: Could not enable Windows auto-startup ($($_.Exception.Message)). You can always run .\run_aurelius.bat manually." -ForegroundColor Yellow
 }
+try {
+    $desk = [Environment]::GetFolderPath("Desktop")
+    if ($desk -and (Test-Path $desk)) {
+        & "$Dir\.venv\Scripts\python.exe" -c "import win32com.client; sc=win32com.client.Dispatch('WScript.Shell').CreateShortcut(r'$desk\Toggle Aurelius.lnk'); sc.TargetPath=r'$Dir\toggle_aurelius.bat'; sc.WorkingDirectory=r'$Dir'; sc.WindowStyle=7; sc.IconLocation='shell32.dll,168'; sc.Save()"
+    }
+} catch {}
 
 Write-Host "==> Running preflight self-test..."
 $preflight = @'
