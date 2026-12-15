@@ -47,16 +47,16 @@ Talk to your laptop naturally like a phone call—in English, Hindi, or Hinglish
 
 **Linux (Ubuntu / Mint / Debian / Fedora / Arch):**
 ```bash
-git clone https://github.com/anshkumarsingh8228-web/jarvis-voice-assistant.git
-cd jarvis-voice-assistant
+git clone https://github.com/anshkumarsingh8228-web/aurelius-voice-assistant.git
+cd aurelius-voice-assistant
 chmod +x install_linux.sh
 ./install_linux.sh
 ```
 
 **Windows 10 / 11 (PowerShell — Python 3.11 / 3.12 recommended):**
 ```powershell
-git clone https://github.com/anshkumarsingh8228-web/jarvis-voice-assistant.git
-cd jarvis-voice-assistant
+git clone https://github.com/anshkumarsingh8228-web/aurelius-voice-assistant.git
+cd aurelius-voice-assistant
 powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
 .\run_aurelius.bat
 ```
