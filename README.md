@@ -66,7 +66,18 @@ Remove-Item "$env:TEMP\aurelius.zip" -Force
 Set-Location .\aurelius-voice-assistant-main
 powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
 ```
-*(Automatically installs Python 3.12 via `winget` if missing, sets up `.venv` and offline models, enables Windows auto-startup, and starts Aurelius in the background. You can also run `.\run_aurelius.bat` anytime to launch it in a console window.)*
+*(Automatically finds or installs Python 3.12 via `winget` or `python.org`, sets up `.venv` and offline models, runs a mic/import self-test, enables Windows auto-startup, and starts Aurelius in the background.)*
+
+### 3. Troubleshooting & Manual Fallback
+If automatic installation or wake-word fails on any PC:
+- **See live error logs instead of silent background mode:**
+  - **Windows:** Double-click `run_aurelius.bat` (or run `.venv\Scripts\python.exe aurelius.py --active` to test immediately without saying the wake word) or check `aurelius_data\aurelius.log`.
+  - **Linux:** Run `journalctl --user -u aurelius-voice.service -f` or run `./.venv/bin/python aurelius.py --active` directly in a terminal.
+- **Manual Windows setup (if PowerShell download/auto-Python is blocked):**
+  1. Download **Python 3.12 (64-bit)** from [python.org/downloads/windows](https://www.python.org/downloads/windows/) and check **Add python.exe to PATH**.
+  2. Click **Code → Download ZIP** on this GitHub page, extract the folder, open PowerShell inside it, and run: `powershell -ExecutionPolicy Bypass -File .\install_windows.ps1`
+- **API Key / Mic not working:** Ensure `.env` has `GEMINI_API_KEY=your_key` with no quotes/spaces, and verify your default microphone is unmuted in OS Sound Settings.
+- **Linux Wayland note:** If window tiling/typing doesn't respond on Ubuntu/Fedora Wayland, log out, click the gear icon at login, and choose **Ubuntu on Xorg** / **X11**.
 
 ---
 
