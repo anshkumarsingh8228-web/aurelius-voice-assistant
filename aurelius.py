@@ -1,0 +1,1281 @@
+#!/usr/bin/env python3
+"""
+Aurelius - Free Hands-Free Gemini Live Voice Assistant (Linux & Windows)
+- Low-CPU offline wake word (Silero VAD + Vosk)
+- Real-time bidirectional Native Audio via Google Gemini Live API
+- Cross-platform desktop, browser, YouTube, media, timer/alarm, voice typing, notes, and system control
+"""
+
+import asyncio
+import collections
+import datetime
+import json
+import logging
+import os
+import queue
+import re
+import signal
+import sys
+import threading
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+import httpx
+import numpy as np
+import onnxruntime as ort
+import sounddevice as sd
+import vosk
+
+if sys.platform == "win32":
+    import platform_windows as plat
+else:
+    import platform_linux as plat
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODELS_DIR = os.path.join(BASE_DIR, "models")
+DATA_DIR = os.path.join(BASE_DIR, "aurelius_data")
+NOTES_PATH = os.path.join(DATA_DIR, "notes.json")
+ALERTS_PATH = os.path.join(DATA_DIR, "alerts.json")
+HISTORY_PATH = os.path.join(BASE_DIR, "history.json")
+PROJECTS_PATH = os.path.join(BASE_DIR, "projects.json")
+
+INPUT_RATE = 16000
+OUTPUT_RATE = 24000
+LIVE_CHUNK = 512  # 32 ms @ 16 kHz (Silero VAD frame size)
+MAX_HISTORY_TURNS = 10
+
+
+def _load_dotenv() -> None:
+    env_path = os.path.join(BASE_DIR, ".env")
+    if not os.path.exists(env_path):
+        return
+    with open(env_path, "r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k, v = k.strip(), v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
+
+
+_load_dotenv()
+
+MODEL_ID = os.environ.get("GEMINI_LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
+VOICE_NAME = os.environ.get("VOICE_NAME", "Puck")
+INACTIVITY_TIMEOUT_SEC = float(os.environ.get("INACTIVITY_TIMEOUT_SEC", "30"))
+DEFAULT_SAVE_SCREENSHOT = os.environ.get("SCREENSHOT_SAVE", "false").lower() in ("1", "true", "yes")
+
+BASE_SYSTEM_PROMPT = (
+    "You are Aurelius, a fast, friendly live voice buddy on the user's computer. "
+    "LANGUAGE & TONE: Talk naturally like a close friend in everyday Hinglish (Hindi+English mix) or English matching how the user talks—NEVER speak pure/formal Hindi, and avoid forced slang. Keep tool confirmations brief (2-6 words). "
+    "HONESTY: NEVER claim an action succeeded unless its tool returned ok=true; NEVER invent screen items, mouse positions, or window states. "
+    "MULTI-COMMAND: Execute ALL commands in the user's request in order before replying. "
+    "RULES: close_app to close (never pass 'close'/'band' to open_web); open_app for apps/PWAs; "
+    "window_control(page_back) for plain 'back karo', media_control(backward/forward) ONLY for timed seek ('10s piche'), media_control(previous) for 'pichhla video'; "
+    "open_web(site='youtube') for YouTube search/'home', play_youtube for topic/creator-latest; "
+    "type_text uses Roman/English letters only (never Devanagari); set_timer/set_alarm/set_reminder support Hinglish times; end_call only on goodbye ('bye', 'so jao')."
+)
+
+YT_HISTORY: list[tuple[str, str]] = []
+WAKE_FOLLOWERS = ("aurelio", "cornelius", "delirious", "elias", "julius", "or really us", "oh really us", "really us", "our alias")
+WAKE_PHRASES = tuple(f"hey {w}" for w in WAKE_FOLLOWERS)
+
+ALERTS_LOCK = threading.Lock()
+ACTIVE_TIMERS: dict[str, dict] = {}
+ALERT_RINGING = threading.Event()
+ALERT_RING_LABEL = ["Alert"]
+_ALERT_SEQ = 0
+
+
+class SileroVAD:
+    """Single-threaded neural voice activity detector (low CPU)."""
+
+    def __init__(self, model_path: str):
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        self.session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+        self.sr = np.array(INPUT_RATE, dtype=np.int64)
+        self.reset()
+
+    def reset(self) -> None:
+        self.h = np.zeros((2, 1, 64), dtype=np.float32)
+        self.c = np.zeros((2, 1, 64), dtype=np.float32)
+
+    def prob(self, pcm_int16: np.ndarray) -> float:
+        audio = (pcm_int16.astype(np.float32) / 32768.0).reshape(1, -1)
+        out, self.h, self.c = self.session.run(
+            None, {"input": audio, "sr": self.sr, "h": self.h, "c": self.c}
+        )
+        return float(out[0, 0])
+
+
+def load_history() -> list[dict[str, str]]:
+    try:
+        if os.path.exists(HISTORY_PATH):
+            with open(HISTORY_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return data[-MAX_HISTORY_TURNS:]
+    except Exception:
+        pass
+    return []
+
+
+def save_history(history: list[dict[str, str]]) -> None:
+    try:
+        with open(HISTORY_PATH, "w", encoding="utf-8") as f:
+            json.dump(history[-MAX_HISTORY_TURNS:], f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def build_system_prompt(history: list[dict[str, str]]) -> str:
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
+    header = f"{BASE_SYSTEM_PROMPT}\nCurrent local time: {now_str}"
+    if not history:
+        return header
+    lines = [header, "\nRecent conversation context:"]
+    for item in history[-6:]:
+        role = "User" if item.get("role") == "user" else "Aurelius"
+        txt = (item.get("text") or "").strip()
+        if txt:
+            lines.append(f"- {role}: {txt}")
+    return "\n".join(lines)
+
+
+def play_chime(freq_start=520.0, freq_end=780.0, duration=0.15, blocking=True) -> None:
+    try:
+        t = np.linspace(0, duration, int(OUTPUT_RATE * duration), False)
+        half = len(t) // 2
+        tone = np.concatenate([
+            np.sin(2 * np.pi * freq_start * t[:half]),
+            np.sin(2 * np.pi * freq_end * t[half:]),
+        ])
+        envelope = np.linspace(1.0, 0.1, len(tone))
+        sd.play((tone * envelope * 0.16).astype(np.float32), samplerate=OUTPUT_RATE, blocking=blocking)
+    except Exception:
+        pass
+
+
+def _fetch_channel_latest_rss(query: str, headers: dict[str, str]) -> list[tuple[str, str]]:
+    try:
+        ch_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}&sp=EgIQAg%253D%253D"
+        r = httpx.get(ch_url, follow_redirects=True, timeout=5.0, headers=headers)
+        m = re.search(r'"channelId":"(UC[a-zA-Z0-9_-]{22})"', r.text)
+        if not m:
+            return []
+        rss = httpx.get(f"https://www.youtube.com/feeds/videos.xml?channel_id={m.group(1)}", timeout=5.0)
+        root = ET.fromstring(rss.text)
+        ns = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
+        out: list[tuple[str, str]] = []
+        for entry in root.findall("a:entry", ns)[:10]:
+            vid_el = entry.find("yt:videoId", ns)
+            title_el = entry.find("a:title", ns)
+            if vid_el is not None and title_el is not None and vid_el.text and title_el.text:
+                out.append((vid_el.text.strip(), title_el.text.strip()))
+        return out
+    except Exception:
+        return []
+
+
+def fetch_yt_results(query: str, latest: bool = False) -> list[tuple[str, str]]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cookie": "SOCS=CAI",
+    }
+    if latest:
+        rss = _fetch_channel_latest_rss(query, headers)
+        if rss:
+            return rss
+    url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
+    if latest:
+        url += "&sp=CAI%253D"
+    resp = httpx.get(url, follow_redirects=True, timeout=6.0, headers=headers)
+    data = None
+    m = re.search(r'(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*\{', resp.text)
+    if m:
+        try:
+            data, _ = json.JSONDecoder().raw_decode(resp.text, m.end() - 1)
+        except Exception:
+            data = None
+    if not isinstance(data, dict):
+        logging.warning("YouTube ytInitialData parse failed for query=%r (len=%d)", query, len(resp.text))
+        return []
+    results: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def walk(obj):
+        if len(results) >= 10:
+            return
+        if isinstance(obj, dict):
+            for key in ("videoRenderer", "compactVideoRenderer", "gridVideoRenderer"):
+                if key in obj:
+                    vr = obj[key]
+                    vid = vr.get("videoId")
+                    title = "".join(r.get("text", "") for r in vr.get("title", {}).get("runs", [])).strip() or vr.get("title", {}).get("simpleText", "").strip()
+                    if vid and title and vid not in seen:
+                        seen.add(vid)
+                        results.append((vid, title))
+                    return
+            if "lockupViewModel" in obj:
+                lv = obj["lockupViewModel"]
+                vid = lv.get("contentId")
+                title = (
+                    lv.get("metadata", {})
+                    .get("lockupMetadataViewModel", {})
+                    .get("title", {})
+                    .get("content", "")
+                    .strip()
+                )
+                if vid and title and len(vid) == 11 and vid not in seen:
+                    seen.add(vid)
+                    results.append((vid, title))
+                return
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, list):
+            for x in obj:
+                walk(x)
+
+    walk(data)
+    return results
+
+
+def _load_projects() -> list[dict]:
+    try:
+        if os.path.exists(PROJECTS_PATH):
+            with open(PROJECTS_PATH, "r", encoding="utf-8") as f:
+                return json.load(f).get("projects", [])
+    except Exception:
+        pass
+    return []
+
+
+def _health_monitor_loop(stop_flag: list[bool]) -> None:
+    last_warn = {"temp": 0.0, "ram": 0.0}
+    while not stop_flag[0]:
+        for _ in range(30):
+            if stop_flag[0]:
+                return
+            time.sleep(2.0)
+        try:
+            h = plat.get_system_health()
+            now = time.monotonic()
+            temp_c = h.get("temp_c")
+            ram_pct = h.get("ram_percent", 0.0)
+            if temp_c is not None and temp_c >= 85.0 and (now - last_warn["temp"]) >= 600.0:
+                last_warn["temp"] = now
+                msg = f"Laptop temperature {int(round(temp_c))} degree Celsius pahunch gaya hai, thoda check kar lo."
+                logging.warning("HEALTH ALERT: %s", msg)
+                plat.notify("High Temperature Alert", msg)
+                threading.Thread(target=_speak_reminder, args=(msg,), daemon=True).start()
+            elif ram_pct >= 90.0 and (now - last_warn["ram"]) >= 600.0:
+                last_warn["ram"] = now
+                app = h.get("top_ram_app", "background app")
+                msg = f"RAM {int(round(ram_pct))} percent full ho gaya hai, {app} sabse zyada memory use kar raha hai."
+                logging.warning("HEALTH ALERT: %s", msg)
+                plat.notify("High RAM Alert", msg)
+                threading.Thread(target=_speak_reminder, args=(msg,), daemon=True).start()
+        except Exception:
+            pass
+
+
+def _alarm_ring_loop() -> None:
+    deadline = time.monotonic() + 60.0
+    while ALERT_RINGING.is_set() and time.monotonic() < deadline:
+        play_chime(880.0, 1175.0, duration=0.22, blocking=True)
+        for _ in range(7):
+            if not ALERT_RINGING.is_set():
+                return
+            time.sleep(0.1)
+    ALERT_RINGING.clear()
+
+
+def _save_alerts_locked() -> None:
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        data = [
+            {"id": v["id"], "type": v["type"], "label": v["label"], "trigger_at": v["trigger_at"]}
+            for v in ACTIVE_TIMERS.values()
+        ]
+        with open(ALERTS_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        logging.debug("Could not save alerts: %s", exc)
+
+
+def _speak_reminder(message: str) -> None:
+    play_chime(587.0, 880.0, duration=0.18, blocking=True)
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return
+
+    async def _tts() -> bytes:
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=api_key, http_options={"api_version": "v1alpha"})
+        cfg = types.LiveConnectConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE_NAME))
+            ),
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
+        )
+        pcm_parts: list[bytes] = []
+        async with client.aio.live.connect(model=MODEL_ID, config=cfg) as s:
+            prompt = f"Speak this scheduled reminder warmly in everyday Hinglish in 1 short sentence: {message}"
+            await s.send_client_content(
+                turns=types.Content(role="user", parts=[types.Part.from_text(text=prompt)]),
+                turn_complete=True,
+            )
+            async for resp in s.receive():
+                sc = getattr(resp, "server_content", None)
+                if not sc:
+                    continue
+                mt = getattr(sc, "model_turn", None)
+                if mt and getattr(mt, "parts", None):
+                    for p in mt.parts:
+                        inline = getattr(p, "inline_data", None)
+                        if inline and getattr(inline, "data", None):
+                            pcm_parts.append(inline.data)
+                if getattr(sc, "turn_complete", False):
+                    break
+        return b"".join(pcm_parts)
+
+    try:
+        audio_bytes = asyncio.run(asyncio.wait_for(_tts(), timeout=12.0))
+        if audio_bytes:
+            arr = np.frombuffer(audio_bytes, dtype=np.int16)
+            sd.play(arr, samplerate=OUTPUT_RATE, blocking=True)
+    except Exception as exc:
+        logging.debug("Spoken reminder fallback to chime/notification: %s", exc)
+
+
+def _trigger_alert(alert_id: str, label: str, alert_type: str = "timer") -> None:
+    with ALERTS_LOCK:
+        ACTIVE_TIMERS.pop(alert_id, None)
+        _save_alerts_locked()
+    ALERT_RING_LABEL[0] = label
+    logging.info("%s TRIGGERED: %s", alert_type.upper(), label)
+    plat.notify("Aurelius Reminder" if alert_type == "reminder" else "Aurelius Alert", label)
+    if alert_type == "reminder":
+        threading.Thread(target=_speak_reminder, args=(label,), daemon=True).start()
+        return
+    if not ALERT_RINGING.is_set():
+        ALERT_RINGING.set()
+        threading.Thread(target=_alarm_ring_loop, daemon=True).start()
+
+
+def _schedule_alert(aid: str, alert_type: str, label: str, trigger_ts: float, save: bool = True) -> None:
+    delay = max(0.5, trigger_ts - time.time())
+    with ALERTS_LOCK:
+        t = threading.Timer(delay, _trigger_alert, args=(aid, label, alert_type))
+        t.daemon = True
+        ACTIVE_TIMERS[aid] = {"id": aid, "type": alert_type, "label": label, "trigger_at": trigger_ts, "timer": t}
+        t.start()
+        if save:
+            _save_alerts_locked()
+
+
+def load_saved_alerts() -> None:
+    global _ALERT_SEQ
+    if not os.path.exists(ALERTS_PATH):
+        return
+    try:
+        with open(ALERTS_PATH, "r", encoding="utf-8") as f:
+            items = json.load(f)
+        if not isinstance(items, list):
+            return
+    except Exception:
+        return
+    now = time.time()
+    restored = 0
+    for item in items:
+        aid = str(item.get("id", ""))
+        atype = str(item.get("type", "timer"))
+        label = str(item.get("label", "Alert"))
+        ts = float(item.get("trigger_at", 0) or 0)
+        m = re.search(r"(\d+)$", aid)
+        if m:
+            _ALERT_SEQ = max(_ALERT_SEQ, int(m.group(1)))
+        if ts > now + 1.0:
+            _schedule_alert(aid, atype, label, ts, save=False)
+            restored += 1
+        elif atype == "reminder" and (now - ts) <= 3600:
+            plat.notify("Missed Reminder", label)
+    with ALERTS_LOCK:
+        _save_alerts_locked()
+    if restored:
+        logging.info("Restored %d pending alert(s) from disk.", restored)
+
+
+def set_timer(seconds: int, label: str = "Timer") -> dict:
+    global _ALERT_SEQ
+    sec = int(seconds)
+    if sec < 1 or sec > 86400:
+        return {"ok": False, "error": "Timer duration must be between 1 second and 24 hours."}
+    clean_label = (label or "Timer").strip() or "Timer"
+    with ALERTS_LOCK:
+        _ALERT_SEQ += 1
+        aid = f"timer_{_ALERT_SEQ}"
+    _schedule_alert(aid, "timer", clean_label, time.time() + sec)
+    return {"ok": True, "id": aid, "seconds": sec, "label": clean_label}
+
+
+def set_alarm(time_hhmm: str, label: str = "Alarm") -> dict:
+    global _ALERT_SEQ
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(time_hhmm or ""))
+    if not m:
+        return {"ok": False, "error": "Provide alarm time in 24-hour HH:MM format."}
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if hh > 23 or mm > 59:
+        return {"ok": False, "error": "Invalid hour or minute for alarm."}
+    now = datetime.datetime.now()
+    target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if target <= now:
+        target += datetime.timedelta(days=1)
+    clean_label = (label or f"Alarm {hh:02d}:{mm:02d}").strip()
+    with ALERTS_LOCK:
+        _ALERT_SEQ += 1
+        aid = f"alarm_{_ALERT_SEQ}"
+    _schedule_alert(aid, "alarm", clean_label, target.timestamp())
+    return {"ok": True, "id": aid, "time": f"{hh:02d}:{mm:02d}", "label": clean_label}
+
+
+def set_reminder(datetime_str: str, message: str) -> dict:
+    global _ALERT_SEQ
+    msg = (message or "").strip()
+    if not msg:
+        return {"ok": False, "error": "Reminder message is empty."}
+    raw = str(datetime_str or "").strip()
+    now = datetime.datetime.now()
+    target = None
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            target = datetime.datetime.strptime(raw, fmt)
+            break
+        except ValueError:
+            pass
+    if target is None:
+        m = re.match(r"^(\d{1,2}):(\d{2})$", raw)
+        if m:
+            hh, mm = int(m.group(1)), int(m.group(2))
+            if hh <= 23 and mm <= 59:
+                target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                if target <= now:
+                    target += datetime.timedelta(days=1)
+    if target is None:
+        return {"ok": False, "error": "Provide datetime_str as 'YYYY-MM-DD HH:MM' or 'HH:MM'."}
+    delay = (target - now).total_seconds()
+    if delay <= 0 or delay > 365 * 86400:
+        return {"ok": False, "error": "Reminder time must be in the future (within 1 year)."}
+    with ALERTS_LOCK:
+        _ALERT_SEQ += 1
+        aid = f"rem_{_ALERT_SEQ}"
+    _schedule_alert(aid, "reminder", msg, target.timestamp())
+    return {"ok": True, "id": aid, "scheduled_for": target.strftime("%Y-%m-%d %H:%M"), "message": msg}
+
+
+def alarm_control(action: str, snooze_minutes: int = 5) -> dict:
+    act = (action or "").strip().lower()
+    if act == "stop":
+        was_ringing = ALERT_RINGING.is_set()
+        ALERT_RINGING.clear()
+        if was_ringing:
+            return {"ok": True, "action": "stopped_ringing", "label": ALERT_RING_LABEL[0]}
+        with ALERTS_LOCK:
+            count = len(ACTIVE_TIMERS)
+            for item in ACTIVE_TIMERS.values():
+                item["timer"].cancel()
+            ACTIVE_TIMERS.clear()
+            _save_alerts_locked()
+        return {"ok": True, "action": "cancelled_all", "cancelled": count}
+    if act == "snooze":
+        mins = max(1, min(60, int(snooze_minutes or 5)))
+        ALERT_RINGING.clear()
+        return set_timer(mins * 60, label=f"{ALERT_RING_LABEL[0]} (Snoozed)")
+    if act == "cancel":
+        ALERT_RINGING.clear()
+        with ALERTS_LOCK:
+            count = len(ACTIVE_TIMERS)
+            for item in ACTIVE_TIMERS.values():
+                item["timer"].cancel()
+            ACTIVE_TIMERS.clear()
+            _save_alerts_locked()
+        return {"ok": True, "action": "cancelled_all", "cancelled": count}
+    if act == "list":
+        with ALERTS_LOCK:
+            items = [
+                {"id": v["id"], "type": v["type"], "label": v["label"], "remaining_sec": max(0, int(v["trigger_at"] - time.time()))}
+                for v in ACTIVE_TIMERS.values()
+            ]
+        return {"ok": True, "ringing": ALERT_RINGING.is_set(), "active": items}
+    return {"ok": False, "error": f"Unknown alarm action '{act}'"}
+
+
+def open_copied_link() -> dict:
+    clip = plat.get_clipboard_text().strip()
+    m = re.search(r"https?://[^\s<>\"']+", clip)
+    if not m:
+        return {"ok": False, "error": "No valid http or https link found in clipboard."}
+    url = m.group(0).rstrip(".,);]")
+    res = plat.open_url(url, new_tab=True)
+    if res.get("ok"):
+        res["opened_url"] = url
+    return res
+
+
+def _load_notes() -> list[dict]:
+    try:
+        if os.path.exists(NOTES_PATH):
+            with open(NOTES_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return data
+    except Exception:
+        pass
+    return []
+
+
+def _save_notes(notes: list[dict]) -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(NOTES_PATH, "w", encoding="utf-8") as f:
+        json.dump(notes, f, ensure_ascii=False, indent=2)
+
+
+def notes_memory(action: str, content: str = "", query: str = "") -> dict:
+    act = (action or "").strip().lower()
+    notes = _load_notes()
+    if act == "save":
+        txt = (content or "").strip()
+        if not txt:
+            return {"ok": False, "error": "Note content is empty."}
+        entry = {"id": int(time.time() * 1000), "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), "text": txt}
+        notes.append(entry)
+        _save_notes(notes)
+        return {"ok": True, "saved": entry}
+    if act == "list":
+        return {"ok": True, "count": len(notes), "notes": notes[-10:]}
+    if act == "search":
+        q = (query or content or "").strip().lower()
+        if not q:
+            return {"ok": True, "count": len(notes), "notes": notes[-10:]}
+        matches = [n for n in notes if q in str(n.get("text", "")).lower()]
+        return {"ok": True, "count": len(matches), "notes": matches[-10:]}
+    if act in ("delete", "clear"):
+        q = (query or content or "").strip().lower()
+        if act == "clear" or q == "all":
+            _save_notes([])
+            return {"ok": True, "cleared": len(notes)}
+        kept = [n for n in notes if q not in str(n.get("text", "")).lower()]
+        removed = len(notes) - len(kept)
+        _save_notes(kept)
+        return {"ok": True, "removed": removed}
+    return {"ok": False, "error": f"Unknown notes action '{act}'"}
+
+
+def execute_tool(name: str, args: dict) -> dict:
+    try:
+        if name == "open_app":
+            return plat.open_app(str(args.get("app_name", "")))
+        if name == "close_app":
+            return plat.close_app(str(args.get("app_name", "")))
+        if name == "open_terminal":
+            target = str(args.get("target", "home")).strip()
+            projects = _load_projects()
+            return plat.open_terminal(target, projects)
+        if name == "open_web":
+            q = str(args.get("query_or_url", "")).strip()
+            site = str(args.get("site", "google")).strip().lower()
+            new_tab = bool(args.get("new_tab", False))
+            if site == "youtube" and not q.startswith(("http://", "https://")):
+                return plat.search_youtube(q)
+            pwa_hosts = {
+                "gemini": "gemini", "gemini.google.com": "gemini",
+                "chatgpt": "chatgpt", "chatgpt.com": "chatgpt", "chat.openai.com": "chatgpt",
+                "whatsapp": "whatsapp", "web.whatsapp.com": "whatsapp",
+                "youtube": "youtube", "youtube.com": "youtube", "www.youtube.com": "youtube",
+                "instagram": "instagram", "instagram.com": "instagram", "www.instagram.com": "instagram",
+                "github": "github", "github.com": "github",
+                "gmail": "gmail", "mail.google.com": "gmail",
+                "drive": "drive", "drive.google.com": "drive",
+            }
+            q_clean = re.sub(r"^https?://", "", q.lower()).strip("/")
+            if q_clean in pwa_hosts and site in ("google", "", pwa_hosts[q_clean]):
+                res = plat.open_app(pwa_hosts[q_clean])
+                if res.get("ok"):
+                    return res
+            site_search = {
+                "flipkart": f"https://www.flipkart.com/search?q={urllib.parse.quote_plus(q)}",
+                "amazon": f"https://www.amazon.in/s?k={urllib.parse.quote_plus(q)}",
+                "github": f"https://github.com/search?q={urllib.parse.quote_plus(q)}",
+            }
+            if site in site_search and not q.startswith(("http://", "https://")):
+                url = site_search[site]
+            elif q.startswith(("http://", "https://")):
+                url = q
+            elif "." in q and " " not in q:
+                url = f"https://{q}"
+            else:
+                url = f"https://www.google.com/search?q={urllib.parse.quote_plus(q)}"
+            return plat.open_url(url, new_tab=new_tab)
+        if name == "play_youtube":
+            query = str(args.get("query", "")).strip()
+            latest = bool(args.get("latest", False))
+            if not query:
+                return {"ok": False, "error": "Provide a video topic, name, or creator to play."}
+            results = fetch_yt_results(query, latest=latest)
+            if not results:
+                return {"ok": False, "error": "No matching YouTube video found."}
+            vid, vtitle = results[0]
+            res = plat.play_youtube_video(vid)
+            if res.get("ok"):
+                res["playing"] = vtitle
+                if not YT_HISTORY or YT_HISTORY[-1][0] != vid:
+                    YT_HISTORY.append((vid, vtitle))
+                    if len(YT_HISTORY) > 20:
+                        YT_HISTORY.pop(0)
+            return res
+        if name == "media_control":
+            return plat.media_control(
+                str(args.get("action", "")),
+                seconds=args.get("seconds"),
+                percent=args.get("percent"),
+                yt_history=YT_HISTORY,
+            )
+        if name == "window_control":
+            return plat.window_control(
+                str(args.get("action", "")),
+                app_name=str(args.get("app_name", "")),
+                second_app=str(args.get("second_app", "")),
+                steps=args.get("steps"),
+                yt_history=YT_HISTORY,
+            )
+        if name == "bluetooth_control":
+            return plat.bluetooth_control(str(args.get("action", "connect")), str(args.get("device", "")))
+        if name == "project_task":
+            return plat.project_task(str(args.get("task", "")), str(args.get("target", "home")), _load_projects())
+        if name == "system_control":
+            save_shot = bool(args.get("save_to_disk", DEFAULT_SAVE_SCREENSHOT))
+            return plat.system_control(
+                str(args.get("action", "")),
+                value=args.get("value"),
+                mode=str(args.get("mode", "")),
+                save_to_disk=save_shot,
+            )
+        if name == "set_timer":
+            return set_timer(int(args.get("seconds", 0) or 0), str(args.get("label", "Timer")))
+        if name == "set_alarm":
+            return set_alarm(str(args.get("time_hhmm", "")), str(args.get("label", "Alarm")))
+        if name == "alarm_control":
+            return alarm_control(str(args.get("action", "stop")), int(args.get("snooze_minutes", 5) or 5))
+        if name == "set_reminder":
+            return set_reminder(str(args.get("datetime_str", "")), str(args.get("message", "")))
+        if name == "type_text":
+            return plat.paste_text(str(args.get("text", "")))
+        if name == "open_copied_link":
+            return open_copied_link()
+        if name == "notes_memory":
+            return notes_memory(str(args.get("action", "list")), str(args.get("content", "")), str(args.get("query", "")))
+    except Exception as exc:
+        logging.warning("Tool %s error: %s", name, exc)
+        return {"ok": False, "error": str(exc)}
+    return {"ok": False, "error": f"Unknown tool '{name}'"}
+
+
+def _contains_wake_word(json_str: str, min_conf: float = 0.55) -> bool:
+    try:
+        data = json.loads(json_str)
+        txt = " ".join((data.get("text") or "").lower().split())
+        if not any(p in txt for p in WAKE_PHRASES):
+            return False
+        words = data.get("result")
+        if isinstance(words, list) and words:
+            for i, w in enumerate(words):
+                if w.get("word", "").lower() == "hey" and float(w.get("conf", 1.0)) >= 0.45:
+                    tail = words[i + 1 : i + 4]
+                    tail_txt = " ".join(t.get("word", "").lower() for t in tail)
+                    if any(tail_txt.startswith(f) for f in WAKE_FOLLOWERS):
+                        matched_len = next(len(f.split()) for f in WAKE_FOLLOWERS if tail_txt.startswith(f))
+                        confs = [float(t.get("conf", 1.0)) for t in tail[:matched_len]]
+                        if confs and (sum(confs) / len(confs)) >= min_conf:
+                            return True
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def wait_for_wake_word(vad: SileroVAD, vosk_rec, stop_flag: list[bool]) -> bool:
+    audio_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=32)
+
+    def callback(indata, frames, time_info, status):
+        try:
+            audio_q.put_nowait(indata[:, 0].copy())
+        except queue.Full:
+            pass
+
+    vad.reset()
+    vosk_rec.Reset()
+    speech_active = False
+    hangover = 0
+    pre_roll: collections.deque[bytes] = collections.deque(maxlen=4)
+
+    logging.info("Listening offline (low-CPU) for wake word 'Hey Aurelius'...")
+    with sd.InputStream(samplerate=INPUT_RATE, channels=1, dtype="int16", blocksize=1024, callback=callback):
+        while not stop_flag[0]:
+            try:
+                pcm = audio_q.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            p1 = vad.prob(pcm[:LIVE_CHUNK])
+            p2 = vad.prob(pcm[LIVE_CHUNK:])
+            raw = pcm.tobytes()
+
+            if max(p1, p2) >= 0.42:
+                if not speech_active:
+                    speech_active = True
+                    for prev in pre_roll:
+                        vosk_rec.AcceptWaveform(prev)
+                    pre_roll.clear()
+                hangover = 3
+                if vosk_rec.AcceptWaveform(raw) and _contains_wake_word(vosk_rec.Result()):
+                    logging.info("Wake word 'Hey Aurelius' detected!")
+                    return True
+            elif speech_active:
+                hangover -= 1
+                if vosk_rec.AcceptWaveform(raw) and _contains_wake_word(vosk_rec.Result()):
+                    logging.info("Wake word 'Hey Aurelius' detected!")
+                    return True
+                if hangover <= 0:
+                    if _contains_wake_word(vosk_rec.FinalResult()):
+                        logging.info("Wake word 'Hey Aurelius' detected!")
+                        return True
+                    speech_active = False
+                    vosk_rec.Reset()
+            else:
+                pre_roll.append(raw)
+    return False
+
+
+async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) -> None:
+    from google import genai
+    from google.genai import types
+
+    history = load_history()
+    system_prompt = build_system_prompt(history)
+
+    tools = types.Tool(
+        function_declarations=[
+            types.FunctionDeclaration(name="end_call", description="End voice call after YouTube playback or goodbye."),
+            types.FunctionDeclaration(
+                name="open_app",
+                description="Open any installed app or PWA.",
+                parameters=types.Schema(type=types.Type.OBJECT, properties={"app_name": types.Schema(type=types.Type.STRING)}, required=["app_name"]),
+            ),
+            types.FunctionDeclaration(
+                name="close_app",
+                description="Close an open app or PWA window.",
+                parameters=types.Schema(type=types.Type.OBJECT, properties={"app_name": types.Schema(type=types.Type.STRING)}, required=["app_name"]),
+            ),
+            types.FunctionDeclaration(
+                name="open_terminal",
+                description="Open terminal in home or configured project folder.",
+                parameters=types.Schema(type=types.Type.OBJECT, properties={"target": types.Schema(type=types.Type.STRING)}, required=["target"]),
+            ),
+            types.FunctionDeclaration(
+                name="open_web",
+                description="Search inside the SAME YouTube window (site='youtube') without closing it, or open URL/search google/flipkart/amazon/github in single tab.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "query_or_url": types.Schema(type=types.Type.STRING),
+                        "site": types.Schema(type=types.Type.STRING),
+                        "new_tab": types.Schema(type=types.Type.BOOLEAN),
+                    },
+                    required=["query_or_url"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="play_youtube",
+                description="Play a YouTube video by topic, song/video name, or latest=true from a creator (NOT for searching—use open_web site='youtube' for searches).",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "query": types.Schema(type=types.Type.STRING),
+                        "latest": types.Schema(type=types.Type.BOOLEAN),
+                    },
+                    required=["query"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="media_control",
+                description="Video/media across YouTube/Chrome/Firefox/VLC/Celluloid/MPV: play_pause, next, previous, forward (seconds), backward (seconds), jump_start, jump_end, jump_percent (percent), fullscreen, theater (cinema mode), mute_tab.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "action": types.Schema(type=types.Type.STRING),
+                        "seconds": types.Schema(type=types.Type.INTEGER),
+                        "percent": types.Schema(type=types.Type.INTEGER),
+                    },
+                    required=["action"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="window_control",
+                description="Window/browser: split_screen (app_name, second_app), tile_left, tile_right, focus, minimize, maximize, next_workspace, prev_workspace, page_back, page_forward, refresh, close_tab, scroll_down (steps: 1=small, 3-5=large), scroll_up (steps: 1=small, 3-5=large), scroll_top, scroll_bottom.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "action": types.Schema(type=types.Type.STRING),
+                        "app_name": types.Schema(type=types.Type.STRING),
+                        "second_app": types.Schema(type=types.Type.STRING),
+                        "steps": types.Schema(type=types.Type.INTEGER),
+                    },
+                    required=["action"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="project_task",
+                description="Project task: open_vscode (target project folder in VS Code), git_status (target).",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "task": types.Schema(type=types.Type.STRING),
+                        "target": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["task"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="bluetooth_control",
+                description="Bluetooth: power_on, power_off, connect (device), disconnect (device).",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={"action": types.Schema(type=types.Type.STRING), "device": types.Schema(type=types.Type.STRING)},
+                    required=["action"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="system_control",
+                description="System actions: volume_up, volume_down, volume_set, mute (ENTIRE system—only when asked 'system mute', NOT for YouTube), unmute, brightness_up, brightness_down, brightness_set, power_profile (mode), hotspot_on, hotspot_off, screenshot (save_to_disk=true to also save file), lock_screen, sleep, hibernate, health_status (RAM & temperature).",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "action": types.Schema(type=types.Type.STRING),
+                        "value": types.Schema(type=types.Type.INTEGER),
+                        "mode": types.Schema(type=types.Type.STRING),
+                        "save_to_disk": types.Schema(type=types.Type.BOOLEAN),
+                    },
+                    required=["action"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="set_timer",
+                description="Start a countdown timer in seconds with an optional label.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={"seconds": types.Schema(type=types.Type.INTEGER), "label": types.Schema(type=types.Type.STRING)},
+                    required=["seconds"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="set_alarm",
+                description="Set a 24-hour HH:MM alarm with an optional label.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={"time_hhmm": types.Schema(type=types.Type.STRING), "label": types.Schema(type=types.Type.STRING)},
+                    required=["time_hhmm"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="alarm_control",
+                description="Stop, snooze, list, or cancel active alarms, timers, and reminders.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={"action": types.Schema(type=types.Type.STRING), "snooze_minutes": types.Schema(type=types.Type.INTEGER)},
+                    required=["action"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="set_reminder",
+                description="Schedule a spoken reminder at 'YYYY-MM-DD HH:MM' (or 'HH:MM') that speaks aloud if the laptop is on.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={"datetime_str": types.Schema(type=types.Type.STRING), "message": types.Schema(type=types.Type.STRING)},
+                    required=["datetime_str", "message"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="type_text",
+                description="Type/insert spoken text in Roman/English letters only (never Devanagari) directly into whatever window is focused (works in terminals too; handles clipboard automatically, no user copy needed; never call open_terminal/open_app).",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={"text": types.Schema(type=types.Type.STRING)},
+                    required=["text"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="open_copied_link",
+                description="Read clipboard, validate http/https URL, and open it in the browser.",
+            ),
+            types.FunctionDeclaration(
+                name="notes_memory",
+                description="Save, list, search, or delete/clear quick notes in local aurelius_data/notes.json.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "action": types.Schema(type=types.Type.STRING),
+                        "content": types.Schema(type=types.Type.STRING),
+                        "query": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["action"],
+                ),
+            ),
+        ]
+    )
+
+    client = genai.Client(api_key=api_key, http_options={"api_version": "v1alpha"})
+    config = types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE_NAME))),
+        system_instruction=types.Content(parts=[types.Part.from_text(text=system_prompt)]),
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
+        tools=[tools],
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+    )
+
+    vad.reset()
+    play_chime(520.0, 780.0, blocking=False)
+
+    out_buffer: collections.deque[bytes] = collections.deque()
+    in_queue: asyncio.Queue[tuple[bytes, np.ndarray]] = asyncio.Queue(maxsize=120)
+    stop_event = asyncio.Event()
+    last_activity = [time.monotonic()]
+    last_playback_ts = [0.0]
+    model_speaking = [False]
+    playback_primed = [False]
+    loop = asyncio.get_running_loop()
+
+    user_turn_buf: list[str] = []
+    model_turn_buf: list[str] = []
+
+    def flush_turn(role: str, buf: list[str]) -> None:
+        text = " ".join("".join(buf).split()).strip()
+        buf.clear()
+        if text and text != "<noise>":
+            history.append({"role": role, "text": text})
+            save_history(history)
+
+    def safe_put(item: tuple[bytes, np.ndarray]) -> None:
+        if not stop_event.is_set():
+            try:
+                in_queue.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
+    def mic_callback(indata, frames, time_info, status):
+        pcm = indata[:, 0].copy()
+        try:
+            loop.call_soon_threadsafe(safe_put, (pcm.tobytes(), pcm))
+        except Exception:
+            pass
+
+    def spk_callback(outdata, frames, time_info, status):
+        needed = frames * 2
+        chunk = bytearray()
+        if not playback_primed[0] and out_buffer:
+            if sum(len(c) for c in out_buffer) >= 1920 or not model_speaking[0]:
+                playback_primed[0] = True
+        if playback_primed[0] and out_buffer:
+            last_playback_ts[0] = time.monotonic()
+            while len(chunk) < needed and out_buffer:
+                head = out_buffer[0]
+                take = min(needed - len(chunk), len(head))
+                chunk.extend(head[:take])
+                if take < len(head):
+                    out_buffer[0] = head[take:]
+                else:
+                    out_buffer.popleft()
+        if not out_buffer and not model_speaking[0]:
+            playback_primed[0] = False
+        if len(chunk) < needed:
+            chunk.extend(b"\x00" * (needed - len(chunk)))
+        outdata[:] = np.frombuffer(bytes(chunk), dtype=np.int16).reshape(-1, 1)
+
+    ducked_state: dict = {}
+    logging.info("Connecting to Gemini Live (%s)...", MODEL_ID)
+    try:
+        if not plat.is_headphone_output():
+            plat.duck_other_streams(ducked_state)
+        with (
+            sd.InputStream(samplerate=INPUT_RATE, channels=1, dtype="int16", blocksize=LIVE_CHUNK, callback=mic_callback),
+            sd.OutputStream(samplerate=OUTPUT_RATE, channels=1, dtype="int16", blocksize=LIVE_CHUNK, callback=spk_callback),
+        ):
+            for attempt in range(2):
+                stop_event.clear()
+                reconnect = [False]
+                out_buffer.clear()
+                model_speaking[0] = False
+                playback_primed[0] = False
+                while not in_queue.empty():
+                    try:
+                        in_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                config = types.LiveConnectConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE_NAME))),
+                    system_instruction=types.Content(parts=[types.Part.from_text(text=build_system_prompt(history))]),
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                    tools=[tools],
+                    input_audio_transcription=types.AudioTranscriptionConfig(),
+                    output_audio_transcription=types.AudioTranscriptionConfig(),
+                )
+                async with client.aio.live.connect(model=MODEL_ID, config=config) as session:
+                    async def sender():
+                        speaking = False
+                        silent_chunks = 0
+                        barge_in_frames = 0
+                        barge_buf: list[bytes] = []
+                        pre_roll: collections.deque[bytes] = collections.deque(maxlen=4)
+                        hp_out = plat.is_headphone_output()
+                        last_sink_check = time.monotonic()
+                        try:
+                            while not stop_event.is_set():
+                                try:
+                                    data, pcm = await asyncio.wait_for(in_queue.get(), timeout=0.3)
+                                except asyncio.TimeoutError:
+                                    continue
+
+                                now = time.monotonic()
+                                if now - last_sink_check > 2.5:
+                                    hp_out = plat.is_headphone_output()
+                                    if hp_out and ducked_state:
+                                        plat.restore_ducked_streams(ducked_state)
+                                    elif not hp_out:
+                                        plat.duck_other_streams(ducked_state)
+                                    last_sink_check = now
+
+                                playing_echo = model_speaking[0] or bool(out_buffer) or (now - last_playback_ts[0] < 0.50)
+                                if playing_echo and not hp_out:
+                                    speaking = False
+                                    silent_chunks = 0
+                                    barge_in_frames = 0
+                                    barge_buf.clear()
+                                    pre_roll.clear()
+                                    vad.reset()
+                                    continue
+
+                                speech_p = vad.prob(pcm)
+                                if playing_echo and not speaking:
+                                    if speech_p >= 0.55:
+                                        barge_in_frames += 1
+                                        barge_buf.append(data)
+                                        if barge_in_frames >= 2:
+                                            out_buffer.clear()
+                                            model_speaking[0] = False
+                                            playback_primed[0] = False
+                                            speaking = True
+                                            silent_chunks = 0
+                                            last_activity[0] = time.monotonic()
+                                            for bc in barge_buf:
+                                                await session.send_realtime_input(audio=types.Blob(data=bc, mime_type="audio/pcm;rate=16000"))
+                                            barge_buf.clear()
+                                            barge_in_frames = 0
+                                    else:
+                                        barge_in_frames = 0
+                                        barge_buf.clear()
+                                    continue
+
+                                if speech_p >= 0.28:
+                                    if not speaking:
+                                        speaking = True
+                                        for prev in pre_roll:
+                                            await session.send_realtime_input(audio=types.Blob(data=prev, mime_type="audio/pcm;rate=16000"))
+                                        pre_roll.clear()
+                                    silent_chunks = 0
+                                    last_activity[0] = time.monotonic()
+                                    await session.send_realtime_input(audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000"))
+                                else:
+                                    pre_roll.append(data)
+                                    if speaking:
+                                        silent_chunks += 1
+                                        if silent_chunks <= 12:
+                                            await session.send_realtime_input(audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000"))
+                                        else:
+                                            speaking = False
+                                            silent_chunks = 0
+                                            await session.send_realtime_input(audio_stream_end=True)
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception as exc:
+                            logging.warning("Live sender ended: %s", exc)
+                        finally:
+                            stop_event.set()
+
+                    async def receiver():
+                        try:
+                            while not stop_event.is_set():
+                                async for response in session.receive():
+                                    if stop_event.is_set():
+                                        break
+                                    tool_call = getattr(response, "tool_call", None)
+                                    if tool_call and getattr(tool_call, "function_calls", None):
+                                        end_fc = None
+                                        responses = []
+                                        for fc in tool_call.function_calls:
+                                            fname = getattr(fc, "name", "")
+                                            fargs = dict(getattr(fc, "args", None) or {})
+                                            if fname == "end_call":
+                                                end_fc = fc
+                                                responses.append(types.FunctionResponse(id=fc.id, name="end_call", response={"status": "ended"}))
+                                                continue
+                                            result = await asyncio.to_thread(execute_tool, fname, fargs)
+                                            last_activity[0] = time.monotonic()
+                                            responses.append(types.FunctionResponse(id=fc.id, name=fname, response=result))
+                                        if responses:
+                                            try:
+                                                await session.send_tool_response(function_responses=responses)
+                                            except Exception as exc:
+                                                logging.warning("Tool response error: %s", exc)
+                                        if end_fc is not None:
+                                            for _ in range(25):
+                                                if not out_buffer:
+                                                    break
+                                                await asyncio.sleep(0.1)
+                                            stop_event.set()
+                                            break
+                                    sc = getattr(response, "server_content", None)
+                                    if not sc:
+                                        continue
+                                    if getattr(sc, "interrupted", False):
+                                        out_buffer.clear()
+                                        model_speaking[0] = False
+                                        playback_primed[0] = False
+                                    in_tx = getattr(sc, "input_transcription", None)
+                                    if in_tx and getattr(in_tx, "text", None):
+                                        txt = in_tx.text
+                                        if txt.strip() and txt.strip() != "<noise>":
+                                            user_turn_buf.append(txt)
+                                            last_activity[0] = time.monotonic()
+                                    out_tx = getattr(sc, "output_transcription", None)
+                                    if out_tx and getattr(out_tx, "text", None):
+                                        model_turn_buf.append(out_tx.text)
+                                    mt = getattr(sc, "model_turn", None)
+                                    if mt and getattr(mt, "parts", None):
+                                        if user_turn_buf:
+                                            logging.info("You: %s", "".join(user_turn_buf).strip())
+                                            flush_turn("user", user_turn_buf)
+                                        for part in mt.parts:
+                                            inline = getattr(part, "inline_data", None)
+                                            if inline and getattr(inline, "data", None):
+                                                model_speaking[0] = True
+                                                out_buffer.append(inline.data)
+                                                last_activity[0] = time.monotonic()
+                                    if getattr(sc, "turn_complete", False):
+                                        model_speaking[0] = False
+                                        if model_turn_buf:
+                                            logging.info("Aurelius: %s", "".join(model_turn_buf).strip())
+                                            flush_turn("assistant", model_turn_buf)
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception as exc:
+                            logging.warning("Live receiver ended: %s", exc)
+                            if attempt == 0 and "1011" in str(exc):
+                                reconnect[0] = True
+                        finally:
+                            flush_turn("user", user_turn_buf)
+                            flush_turn("assistant", model_turn_buf)
+                            stop_event.set()
+
+                    async def watchdog():
+                        while not stop_event.is_set():
+                            await asyncio.sleep(0.5)
+                            if stop_flag[0]:
+                                stop_event.set()
+                                break
+                            if not out_buffer and (time.monotonic() - last_activity[0] > INACTIVITY_TIMEOUT_SEC):
+                                logging.info("Inactivity timeout; returning to standby.")
+                                stop_event.set()
+                                break
+
+                    tasks = [asyncio.create_task(sender()), asyncio.create_task(receiver()), asyncio.create_task(watchdog())]
+                    await stop_event.wait()
+                    for t in tasks:
+                        t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    if not reconnect[0] or stop_flag[0]:
+                        break
+                    logging.info("Transient 1011; reconnecting session seamlessly...")
+    finally:
+        plat.restore_ducked_streams(ducked_state)
+
+    play_chime(660.0, 440.0)
+
+
+def main() -> None:
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        logging.error("GEMINI_API_KEY is missing. Copy config.example.env to .env and add your key.")
+        sys.exit(1)
+
+    vosk_dir = os.path.join(MODELS_DIR, "vosk-model-small-en-in")
+    silero_path = os.path.join(MODELS_DIR, "silero_vad.onnx")
+    if not os.path.isdir(vosk_dir) or not os.path.isfile(silero_path):
+        logging.error("Missing models in %s. Run the installer script first.", MODELS_DIR)
+        sys.exit(1)
+
+    vosk.SetLogLevel(-1)
+    vosk_model = vosk.Model(vosk_dir)
+    wake_grammar = json.dumps([
+        "hey aurelio", "hey cornelius", "hey delirious", "hey elias", "hey julius",
+        "hey or really us", "hey oh really us", "hey really us", "hey our alias",
+        "aurelio", "cornelius", "delirious", "serious", "curious", "various", "really", "us",
+        "hey", "hello", "yes", "no", "okay", "what", "how", "why", "this", "that", "there",
+        "where", "you", "are", "they", "we", "good", "bad", "nice", "please", "thanks",
+        "sorry", "right", "now", "later", "open", "close", "video", "youtube", "scroll",
+        "back", "play", "stop", "is", "[unk]",
+    ])
+    vosk_rec = vosk.KaldiRecognizer(vosk_model, INPUT_RATE, wake_grammar)
+    vosk_rec.SetWords(True)
+    vad = SileroVAD(silero_path)
+
+    stop_flag = [False]
+
+    def handle_sig(signum, frame):
+        stop_flag[0] = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+    load_saved_alerts()
+    threading.Thread(target=_health_monitor_loop, args=(stop_flag,), daemon=True).start()
+
+    while not stop_flag[0]:
+        try:
+            if wait_for_wake_word(vad, vosk_rec, stop_flag):
+                asyncio.run(run_live_session(api_key, vad, stop_flag))
+                time.sleep(0.4)
+        except KeyboardInterrupt:
+            break
+        except Exception as exc:
+            logging.error("Live session error: %s", exc)
+            time.sleep(2.0)
+
+
+if __name__ == "__main__":
+    main()

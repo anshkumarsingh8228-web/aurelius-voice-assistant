@@ -4,14 +4,14 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 
-echo "==> Installing system dependencies (xdotool, wmctrl, curl, unzip)..."
+echo "==> Installing system dependencies (xdotool, wmctrl, xclip, curl, unzip)..."
 if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update -qq
-    sudo apt-get install -y xdotool wmctrl curl unzip python3-venv python3-pip
+    sudo apt-get install -y xdotool wmctrl xclip curl unzip python3-venv python3-pip
 elif command -v dnf >/dev/null 2>&1; then
-    sudo dnf install -y xdotool wmctrl curl unzip python3-pip
+    sudo dnf install -y xdotool wmctrl xclip curl unzip python3-pip
 elif command -v pacman >/dev/null 2>&1; then
-    sudo pacman -S --needed --noconfirm xdotool wmctrl curl unzip python-pip
+    sudo pacman -S --needed --noconfirm xdotool wmctrl xclip curl unzip python-pip
 fi
 
 echo "==> Creating Python virtual environment (.venv)..."
@@ -43,16 +43,16 @@ fi
 
 SERVICE_DIR="$HOME/.config/systemd/user"
 mkdir -p "$SERVICE_DIR"
-cat <<EOF > "$SERVICE_DIR/jarvis-voice.service"
+cat <<EOF > "$SERVICE_DIR/aurelius-voice.service"
 [Unit]
-Description=Jarvis Hands-Free Gemini Live Voice Assistant
+Description=Aurelius Hands-Free Gemini Live Voice Assistant
 After=network-online.target pipewire.service pulseaudio.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=$DIR
-ExecStart=$DIR/.venv/bin/python $DIR/jarvis.py
+ExecStart=$DIR/.venv/bin/python $DIR/aurelius.py
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
@@ -63,8 +63,8 @@ WantedBy=default.target
 EOF
 
 systemctl --user daemon-reload
-systemctl --user enable --now jarvis-voice.service
+systemctl --user enable --now aurelius-voice.service
 
 echo ""
-echo "Done! Jarvis is running in the background. Just say 'Jarvis'!"
-echo "Logs: journalctl --user -u jarvis-voice.service -f"
+echo "Done! Aurelius is running in the background. Just say 'Aurelius'!"
+echo "Logs: journalctl --user -u aurelius-voice.service -f"

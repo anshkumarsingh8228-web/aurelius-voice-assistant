@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 APP_ALIASES = {
@@ -16,6 +17,8 @@ APP_ALIASES = {
     "visual_studio_code": "vscode",
     "file_manager": "files",
     "calc": "calculator",
+    "youtube_pwa": "youtube",
+    "vlc_media_player": "vlc",
 }
 
 BUILTIN_WM_HINTS = {
@@ -24,6 +27,29 @@ BUILTIN_WM_HINTS = {
     "terminal": "terminal",
     "files": "nemo",
 }
+
+PWA_FRESH_WATCH = [False]
+
+
+def _find_app_windows(key: str, wm_class: str) -> list[str]:
+    wids = _find_windows_by_class(wm_class)
+    if wids:
+        return wids
+    res = subprocess.run(["wmctrl", "-l"], env=_gui_env(), capture_output=True, text=True, timeout=1.5)
+    needle = key.replace("_", " ").lower()
+    for line in (res.stdout or "").splitlines():
+        low = line.lower()
+        if needle in low or key.lower() in low:
+            wids.append(line.split(None, 1)[0])
+    return wids
+
+
+def _is_window_fullscreen(wid: str, env: dict[str, str]) -> bool:
+    try:
+        out = subprocess.run(["xprop", "-id", wid, "_NET_WM_STATE"], env=env, capture_output=True, text=True, timeout=1.0).stdout
+        return "_NET_WM_STATE_FULLSCREEN" in out
+    except Exception:
+        return False
 
 
 def _gui_env() -> dict[str, str]:
@@ -41,6 +67,8 @@ def _spawn(cmd: list[str]) -> None:
 
 def _norm(raw: str) -> str:
     clean = str(raw or "").strip().lower().replace(" ", "_").replace("-", "_")
+    if clean.endswith("_pwa") and len(clean) > 4:
+        clean = clean[:-4]
     return APP_ALIASES.get(clean, clean)
 
 
@@ -142,7 +170,7 @@ def open_app(raw_name: str) -> dict:
 def close_app(raw_name: str) -> dict:
     key = _norm(raw_name)
     wc = _resolve_wm_class("google-chrome" if key == "chrome" else key)
-    wids = _find_windows_by_class(wc)
+    wids = _find_app_windows(key, wc)
     if not wids:
         return {"ok": False, "error": f"{key} is not currently open."}
     targets = [wids[-1]] if key == "terminal" else wids
@@ -152,15 +180,21 @@ def close_app(raw_name: str) -> dict:
     return {"ok": True, "closed": key, "windows_closed": len(targets)}
 
 
-def open_terminal(target: str, projects: list[dict]) -> dict:
+def _resolve_project_dir(target: str, projects: list[dict]) -> str:
     folder = os.path.expanduser("~")
-    t_low = target.strip().lower()
+    t_low = str(target or "").strip().lower()
+    if not t_low or t_low in ("home", "~"):
+        return folder
     for p in projects:
         if t_low in (str(p.get("name", "")).lower(), os.path.basename(str(p.get("path", ""))).lower()):
             cand = os.path.expanduser(str(p.get("path", "")))
             if os.path.isdir(cand):
-                folder = cand
-                break
+                return cand
+    return folder
+
+
+def open_terminal(target: str, projects: list[dict]) -> dict:
+    folder = _resolve_project_dir(target, projects)
     for term in ("gnome-terminal", "xfce4-terminal", "konsole", "x-terminal-emulator"):
         if shutil.which(term):
             if term == "gnome-terminal":
@@ -169,6 +203,23 @@ def open_terminal(target: str, projects: list[dict]) -> dict:
                 _spawn([term])
             return {"ok": True, "directory": folder}
     return {"ok": False, "error": "No terminal emulator found."}
+
+
+def project_task(task: str, target: str, projects: list[dict]) -> dict:
+    act = task.strip().lower()
+    folder = _resolve_project_dir(target, projects)
+    if act == "open_vscode":
+        if not shutil.which("code"):
+            return {"ok": False, "error": "VS Code ('code') CLI not found."}
+        _spawn(["code", folder])
+        return {"ok": True, "task": "open_vscode", "directory": folder}
+    if act == "git_status":
+        r = subprocess.run(["git", "-C", folder, "status", "--porcelain"], capture_output=True, text=True, timeout=3)
+        if r.returncode != 0:
+            return {"ok": False, "error": f"'{os.path.basename(folder)}' is not a git repo."}
+        lines = [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
+        return {"ok": True, "directory": os.path.basename(folder), "changed_files": len(lines)}
+    return {"ok": False, "error": f"Unknown project task '{act}'"}
 
 
 def open_url(url: str, new_tab: bool = False) -> dict:
@@ -204,6 +255,18 @@ def _youtube_window_id() -> str | None:
 
 def search_youtube(query: str) -> dict:
     env = _gui_env()
+    PWA_FRESH_WATCH[0] = False
+    if query.strip().lower() in ("home", "homepage", "youtube home", "home page"):
+        desktop_id, _ = _find_desktop_entry("youtube")
+        if desktop_id and desktop_id.startswith("chrome-") and shutil.which("google-chrome"):
+            app_id = desktop_id.replace("chrome-", "").replace("-Default.desktop", "")
+            wid = _youtube_window_id()
+            if wid:
+                subprocess.run(["wmctrl", "-i", "-c", wid], env=env, timeout=1.5)
+                time.sleep(0.2)
+            _spawn(["google-chrome", "--profile-directory=Default", f"--app-id={app_id}", "--app-launch-url-for-shortcuts-menu-item=https://www.youtube.com/"])
+            return {"ok": True, "page": "home"}
+        return open_url("https://www.youtube.com/")
     wid = _youtube_window_id()
     if not wid:
         open_res = open_app("youtube")
@@ -217,6 +280,8 @@ def search_youtube(query: str) -> dict:
             return open_url(f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}")
         time.sleep(1.2)
     subprocess.run(["wmctrl", "-i", "-a", wid], env=env, timeout=1.5)
+    if not query.strip():
+        return {"ok": True, "opened": "youtube"}
     time.sleep(0.2)
     subprocess.run(["xdotool", "key", "--clearmodifiers", "Escape"], env=env, timeout=1.5)
     time.sleep(0.05)
@@ -239,6 +304,7 @@ def play_youtube_video(video_id: str) -> dict:
         if wid:
             subprocess.run(["wmctrl", "-i", "-c", wid], env=_gui_env(), timeout=1.5)
             time.sleep(0.25)
+        PWA_FRESH_WATCH[0] = True
         _spawn(["google-chrome", "--profile-directory=Default", f"--app-id={app_id}", f"--app-launch-url-for-shortcuts-menu-item={url}"])
         return {"ok": True, "video_id": video_id}
     return open_url(url)
@@ -258,28 +324,52 @@ def _has_active_media_stream() -> bool:
     return False
 
 
-def media_control(action: str, seconds=None, percent=None) -> dict:
+def media_control(action: str, seconds=None, percent=None, yt_history: list | None = None) -> dict:
     act = action.strip().lower()
     sec = max(5, min(3600, int(seconds))) if isinstance(seconds, (int, float)) else 10
     env = _gui_env()
     yt_wid = _youtube_window_id()
+    browser_wids = _find_windows_by_class("google-chrome") or _find_windows_by_class("chromium") or _find_windows_by_class("firefox")
+    player_wids = []
+    for cls in ("vlc", "celluloid", "mpv"):
+        player_wids.extend(_find_windows_by_class(cls))
+    all_media = ([yt_wid] if yt_wid else []) + browser_wids + player_wids
+    vid_wid = all_media[-1] if all_media else None
+    if len(all_media) > 1:
+        try:
+            act_dec = int(subprocess.run(["xdotool", "getactivewindow"], env=env, capture_output=True, text=True, timeout=1.0).stdout.strip())
+            vid_wid = next((w for w in all_media if int(w, 16) == act_dec), yt_wid or all_media[-1])
+        except Exception:
+            vid_wid = yt_wid or all_media[-1]
+    is_yt = bool(yt_wid and vid_wid == yt_wid)
+    if vid_wid and not is_yt:
+        try:
+            wtitle = subprocess.run(["xdotool", "getwindowname", vid_wid], env=env, capture_output=True, text=True, timeout=1.0).stdout.lower()
+            is_yt = "youtube" in wtitle
+        except Exception:
+            pass
 
     if act in ("forward", "forward_10s", "backward", "back_10s", "jump_start", "jump_end", "jump_percent"):
-        if not yt_wid:
-            return {"ok": False, "error": "YouTube is not open right now."}
-        subprocess.run(["wmctrl", "-i", "-a", yt_wid], env=env, timeout=1.5)
+        if not vid_wid:
+            return {"ok": False, "error": "No video or browser window is open right now."}
+        subprocess.run(["wmctrl", "-i", "-a", vid_wid], env=env, timeout=1.5)
         time.sleep(0.08)
         if act in ("forward", "forward_10s", "backward", "back_10s"):
             is_fwd = act in ("forward", "forward_10s")
-            k10, k5 = ("l", "Right") if is_fwd else ("j", "Left")
-            rep10 = sec // 10
-            if rep10 > 0:
-                subprocess.run(["xdotool", "key", "--clearmodifiers", "--repeat", str(rep10), "--delay", "5", k10], env=env, timeout=5.0)
-            if sec % 10 >= 3:
-                subprocess.run(["xdotool", "key", "--clearmodifiers", k5], env=env, timeout=1.5)
+            if is_yt:
+                k10, k5 = ("l", "Right") if is_fwd else ("j", "Left")
+                rep10 = sec // 10
+                if rep10 > 0:
+                    subprocess.run(["xdotool", "key", "--clearmodifiers", "--repeat", str(rep10), "--delay", "5", k10], env=env, timeout=5.0)
+                if sec % 10 >= 3:
+                    subprocess.run(["xdotool", "key", "--clearmodifiers", k5], env=env, timeout=1.5)
+            else:
+                k5 = "Right" if is_fwd else "Left"
+                rep5 = max(1, min(120, round(sec / 5)))
+                subprocess.run(["xdotool", "key", "--clearmodifiers", "--repeat", str(rep5), "--delay", "10", k5], env=env, timeout=5.0)
             return {"ok": True, "action": act, "seconds": sec}
         if act == "jump_start":
-            subprocess.run(["xdotool", "key", "--clearmodifiers", "0"], env=env, timeout=1.5)
+            subprocess.run(["xdotool", "key", "--clearmodifiers", "0" if is_yt else "Home"], env=env, timeout=1.5)
             return {"ok": True, "action": "jump_start"}
         if act == "jump_end":
             subprocess.run(["xdotool", "key", "--clearmodifiers", "9"], env=env, timeout=1.5)
@@ -288,20 +378,44 @@ def media_control(action: str, seconds=None, percent=None) -> dict:
         subprocess.run(["xdotool", "key", "--clearmodifiers", digit], env=env, timeout=1.5)
         return {"ok": True, "action": "jump_percent", "percent": int(digit) * 10}
 
-    yt_keys = {"fullscreen": "f", "mute_tab": "m"}
+    yt_keys = {"fullscreen": "f", "mute_tab": "m", "theater": "t", "cinema_mode": "t"}
     if act in yt_keys:
-        if not yt_wid:
-            return {"ok": False, "error": "YouTube is not open right now."}
-        subprocess.run(["wmctrl", "-i", "-a", yt_wid], env=env, timeout=1.5)
+        if not vid_wid:
+            return {"ok": False, "error": "No video or browser window is open right now."}
+        subprocess.run(["wmctrl", "-i", "-a", vid_wid], env=env, timeout=1.5)
         time.sleep(0.08)
         subprocess.run(["xdotool", "key", "--clearmodifiers", yt_keys[act]], env=env, timeout=1.5)
         return {"ok": True, "action": act}
 
-    if yt_wid and act in ("play_pause", "next", "previous"):
-        yt_nav = {"play_pause": "k", "next": "Shift+n", "previous": "Shift+p"}
-        subprocess.run(["wmctrl", "-i", "-a", yt_wid], env=env, timeout=1.5)
+    if vid_wid and act in ("play_pause", "next", "previous"):
+        if act == "previous":
+            t_before = subprocess.run(["xdotool", "getwindowname", vid_wid], env=env, capture_output=True, text=True, timeout=1.0).stdout.strip()
+            was_fs = _is_window_fullscreen(vid_wid, env)
+            subprocess.run(["wmctrl", "-i", "-a", vid_wid], env=env, timeout=1.5)
+            time.sleep(0.08)
+            subprocess.run(["xdotool", "key", "--clearmodifiers", "Shift+p"], env=env, timeout=1.5)
+            time.sleep(0.35)
+            t_after = subprocess.run(["xdotool", "getwindowname", vid_wid], env=env, capture_output=True, text=True, timeout=1.0).stdout.strip()
+            if t_before == t_after:
+                if yt_history and len(yt_history) >= 2:
+                    yt_history.pop()
+                    prev_vid, prev_title = yt_history[-1]
+                    play_youtube_video(prev_vid)
+                    return {"ok": True, "action": "previous", "playing": prev_title}
+                if was_fs:
+                    subprocess.run(["xdotool", "key", "--clearmodifiers", "f"], env=env, timeout=1.5)
+                    time.sleep(0.15)
+                    if yt_wid and vid_wid == yt_wid and PWA_FRESH_WATCH[0]:
+                        PWA_FRESH_WATCH[0] = False
+                        return search_youtube("home")
+                    subprocess.run(["xdotool", "key", "--clearmodifiers", "Alt+Left"], env=env, timeout=1.5)
+                    return {"ok": True, "action": "exited_fullscreen_back"}
+                return {"ok": False, "error": "No previous video in history."}
+            return {"ok": True, "action": "previous"}
+        key_to_send = ("k" if is_yt else "space") if act == "play_pause" else "Shift+n"
+        subprocess.run(["wmctrl", "-i", "-a", vid_wid], env=env, timeout=1.5)
         time.sleep(0.08)
-        subprocess.run(["xdotool", "key", "--clearmodifiers", yt_nav[act]], env=env, timeout=1.5)
+        subprocess.run(["xdotool", "key", "--clearmodifiers", key_to_send], env=env, timeout=1.5)
         return {"ok": True, "action": act}
 
     xf_keys = {"play_pause": "XF86AudioPlay", "next": "XF86AudioNext", "previous": "XF86AudioPrev"}
@@ -313,7 +427,7 @@ def media_control(action: str, seconds=None, percent=None) -> dict:
     return {"ok": False, "error": f"Unknown media action '{act}'"}
 
 
-def window_control(action: str, app_name: str = "", second_app: str = "", steps=None) -> dict:
+def window_control(action: str, app_name: str = "", second_app: str = "", steps=None, yt_history: list | None = None) -> dict:
     act = action.strip().lower()
     rep = max(1, min(15, int(steps))) if isinstance(steps, (int, float)) else 1
     env = _gui_env()
@@ -329,28 +443,58 @@ def window_control(action: str, app_name: str = "", second_app: str = "", steps=
         "scroll_top": "Home", "scroll_bottom": "End",
     }
     if act in browser_keys:
-        wids = _find_windows_by_class("google-chrome") or _find_windows_by_class("chromium") or _find_windows_by_class("firefox")
-        if not wids:
-            yt = _youtube_window_id()
-            wids = [yt] if yt else []
-        if not wids:
+        yt = _youtube_window_id()
+        ch_wids = _find_windows_by_class("google-chrome") or _find_windows_by_class("chromium") or _find_windows_by_class("firefox")
+        all_wids = ([yt] if yt else []) + ch_wids
+        if not all_wids:
             return {"ok": False, "error": "No browser or YouTube window is currently open."}
-        subprocess.run(["wmctrl", "-i", "-a", wids[-1]], env=env, timeout=1.5)
+        try:
+            active_dec = int(subprocess.run(["xdotool", "getactivewindow"], env=env, capture_output=True, text=True, timeout=1.0).stdout.strip())
+            target_wid = next((w for w in all_wids if int(w, 16) == active_dec), all_wids[0])
+        except Exception:
+            target_wid = all_wids[0]
+        subprocess.run(["wmctrl", "-i", "-a", target_wid], env=env, timeout=1.5)
         time.sleep(0.08)
-        for _ in range(rep if act in ("scroll_down", "scroll_up") else 1):
-            subprocess.run(["xdotool", "key", "--clearmodifiers", browser_keys[act]], env=env, timeout=1.5)
+        if act in ("scroll_down", "scroll_up", "scroll_top", "scroll_bottom"):
+            try:
+                geo = subprocess.run(["xdotool", "getwindowgeometry", "--shell", target_wid], env=env, capture_output=True, text=True, timeout=1.0).stdout
+                wm = re.search(r"WIDTH=(\d+)", geo)
+                hm = re.search(r"HEIGHT=(\d+)", geo)
+                cx = int(wm.group(1)) // 2 if wm else 500
+                cy = int(hm.group(1)) // 2 if hm else 400
+                subprocess.run(["xdotool", "mousemove", "--sync", "--window", target_wid, str(cx), str(cy)], env=env, timeout=1.5)
+            except Exception:
+                pass
+            btn = "5" if act in ("scroll_down", "scroll_bottom") else "4"
+            is_edge = act in ("scroll_top", "scroll_bottom")
+            clicks = 60 if is_edge else min(45, max(4, rep * 6))
+            delay = "5" if is_edge else "12"
+            subprocess.run(["xdotool", "click", "--repeat", str(clicks), "--delay", delay, btn], env=env, timeout=3.0)
+            return {"ok": True, "action": act, "clicks": clicks}
+        if act == "page_back":
+            if _is_window_fullscreen(target_wid, env):
+                return media_control("previous", yt_history=yt_history)
+            if yt and target_wid == yt and PWA_FRESH_WATCH[0]:
+                PWA_FRESH_WATCH[0] = False
+                if yt_history and len(yt_history) >= 2:
+                    yt_history.pop()
+                    prev_vid, prev_title = yt_history[-1]
+                    play_youtube_video(prev_vid)
+                    return {"ok": True, "action": "page_back", "playing": prev_title}
+                return search_youtube("home")
+        subprocess.run(["xdotool", "key", "--clearmodifiers", browser_keys[act]], env=env, timeout=1.5)
         return {"ok": True, "action": act}
 
     def _ensure(raw: str) -> tuple[str, str | None]:
         k = _norm(raw)
         wc = _resolve_wm_class("google-chrome" if k == "chrome" else k)
-        ws = _find_windows_by_class(wc)
+        ws = _find_app_windows(k, wc)
         if not ws:
             if not open_app(k).get("ok"):
                 return k, None
             for _ in range(20):
                 time.sleep(0.25)
-                ws = _find_windows_by_class(wc)
+                ws = _find_app_windows(k, wc)
                 if ws:
                     break
         return k, (ws[-1] if ws else None)
@@ -377,8 +521,15 @@ def window_control(action: str, app_name: str = "", second_app: str = "", steps=
         _tile(w, "left" if act == "tile_left" else "right")
         return {"ok": True, "action": act, "app": k}
 
+    if act == "maximize":
+        k, w = _ensure(app_name)
+        if not w:
+            return {"ok": False, "error": f"{k} window not found."}
+        subprocess.run(["wmctrl", "-i", "-r", w, "-b", "add,maximized_vert,maximized_horz"], env=env, timeout=1.5)
+        subprocess.run(["wmctrl", "-i", "-a", w], env=env, timeout=1.5)
+        return {"ok": True, "action": "maximize", "app": k}
     k = _norm(app_name)
-    ws = _find_windows_by_class(_resolve_wm_class("google-chrome" if k == "chrome" else k))
+    ws = _find_app_windows(k, _resolve_wm_class("google-chrome" if k == "chrome" else k))
     if not ws:
         return {"ok": False, "error": f"{k} window is not open."}
     wid = ws[-1]
@@ -388,25 +539,51 @@ def window_control(action: str, app_name: str = "", second_app: str = "", steps=
     if act == "minimize":
         subprocess.run(["xdotool", "windowminimize", wid], env=env, timeout=1.5)
         return {"ok": True, "action": "minimize", "app": k}
-    if act == "maximize":
-        subprocess.run(["wmctrl", "-i", "-r", wid, "-b", "toggle,maximized_vert,maximized_horz"], env=env, timeout=1.5)
-        return {"ok": True, "action": "maximize", "app": k}
     return {"ok": False, "error": f"Unknown window action '{act}'"}
 
 
-def bluetooth_control(action: str, device: str) -> dict:
+def bluetooth_control(action: str, device: str = "") -> dict:
     act = action.strip().lower()
+    if act in ("on", "power_on", "enable"):
+        op = subprocess.run(["bluetoothctl", "power", "on"], capture_output=True, text=True, timeout=5)
+        if op.returncode == 0:
+            return {"ok": True, "action": "power_on"}
+        return {"ok": False, "error": (op.stdout or op.stderr or "bluetoothctl power on failed").strip()}
+    if act in ("off", "power_off", "disable"):
+        op = subprocess.run(["bluetoothctl", "power", "off"], capture_output=True, text=True, timeout=5)
+        if op.returncode == 0:
+            return {"ok": True, "action": "power_off"}
+        return {"ok": False, "error": (op.stdout or op.stderr or "bluetoothctl power off failed").strip()}
     if act not in ("connect", "disconnect"):
         return {"ok": False, "error": f"Unknown bluetooth action '{act}'"}
     res = subprocess.run(["bluetoothctl", "devices"], capture_output=True, text=True, timeout=3)
-    q = device.strip().lower()
+    paired = []
     for line in (res.stdout or "").splitlines():
         parts = line.split(None, 2)
-        if len(parts) == 3 and parts[0] == "Device" and q in parts[2].lower():
-            op = subprocess.run(["bluetoothctl", act, parts[1]], capture_output=True, text=True, timeout=10)
-            if op.returncode == 0:
-                return {"ok": True, "action": act, "device": parts[2]}
-            return {"ok": False, "error": (op.stdout or op.stderr or "bluetoothctl failed").strip()}
+        if len(parts) == 3 and parts[0] == "Device":
+            paired.append((parts[1], parts[2]))
+    q = device.strip().lower()
+    target = next(((mac, dname) for mac, dname in paired if q and q in dname.lower()), None)
+    generic_audio = {"", "headphones", "headphone", "earbuds", "earbud", "headset", "speaker", "audio", "bluetooth"}
+    if not target and q in generic_audio and paired:
+        if len(paired) == 1:
+            target = paired[0]
+        else:
+            for mac, dname in paired:
+                info = subprocess.run(["bluetoothctl", "info", mac], capture_output=True, text=True, timeout=2).stdout.lower()
+                if "audio sink" in info or "audio-head" in info or "audio-card" in info:
+                    target = (mac, dname)
+                    break
+    if target:
+        mac, dname = target
+        op = subprocess.run(["bluetoothctl", act, mac], capture_output=True, text=True, timeout=10)
+        if op.returncode == 0:
+            return {"ok": True, "action": act, "device": dname}
+        return {"ok": False, "error": (op.stdout or op.stderr or "bluetoothctl failed").strip()}
+    for mgr in (["blueberry"], ["blueman-manager"], ["gnome-control-center", "bluetooth"]):
+        if shutil.which(mgr[0]):
+            _spawn(mgr)
+            return {"ok": False, "error": f"'{device or 'Device'}' is not paired yet; opened Bluetooth manager."}
     return {"ok": False, "error": f"Paired Bluetooth device '{device}' not found."}
 
 
@@ -461,13 +638,103 @@ def system_control(action: str, value=None, mode: str = "", save_to_disk: bool =
             return {"ok": True, "action": "screenshot", "saved_to": out_file, "clipboard": True}
         subprocess.run(["gnome-screenshot", "-c"], env=_gui_env(), check=True, timeout=4)
         return {"ok": True, "action": "screenshot", "clipboard": True}
+    if act == "hotspot_on":
+        if not shutil.which("nmcli"):
+            return {"ok": False, "error": "NetworkManager (nmcli) not available."}
+        devs = subprocess.run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device"], capture_output=True, text=True, timeout=3).stdout
+        wifi_devs = [ln.split(":") for ln in devs.splitlines() if ":wifi:" in ln]
+        if not wifi_devs:
+            return {"ok": False, "error": "No Wi-Fi device found for hotspot."}
+        chosen = next((d for d in wifi_devs if d[2] in ("unmanaged", "disconnected")), wifi_devs[0])
+        if chosen[2] == "unmanaged":
+            subprocess.run(["nmcli", "dev", "set", chosen[0], "managed", "yes"], capture_output=True, timeout=4)
+        cons = subprocess.run(["nmcli", "-t", "-f", "NAME", "con", "show"], capture_output=True, text=True, timeout=3).stdout.splitlines()
+        if "Hotspot" in cons:
+            op = subprocess.run(["nmcli", "con", "up", "Hotspot"], capture_output=True, text=True, timeout=8)
+        else:
+            op = subprocess.run(["nmcli", "device", "wifi", "hotspot", "ifname", chosen[0], "ssid", "Aurelius-Hotspot"], capture_output=True, text=True, timeout=10)
+        if op.returncode == 0:
+            return {"ok": True, "action": "hotspot_on", "device": chosen[0]}
+        return {"ok": False, "error": (op.stderr or op.stdout or "Could not start hotspot.").strip()}
+    if act == "hotspot_off":
+        if not shutil.which("nmcli"):
+            return {"ok": False, "error": "NetworkManager (nmcli) not available."}
+        op = subprocess.run(["nmcli", "con", "down", "Hotspot"], capture_output=True, text=True, timeout=6)
+        if op.returncode == 0:
+            return {"ok": True, "action": "hotspot_off"}
+        return {"ok": False, "error": (op.stderr or op.stdout or "Hotspot is not active.").strip()}
     if act == "lock_screen":
         for cmd in (["loginctl", "lock-session"], ["cinnamon-screensaver-command", "-l"], ["xdg-screensaver", "lock"]):
             if shutil.which(cmd[0]):
                 _spawn(cmd)
                 return {"ok": True, "action": act}
         return {"ok": False, "error": "No screen lock command found."}
+    if act == "sleep":
+        threading.Timer(0.8, lambda: subprocess.Popen(["systemctl", "suspend"])).start()
+        return {"ok": True, "action": "sleep"}
+    if act == "hibernate":
+        try:
+            with open("/sys/power/state", "r", encoding="utf-8") as f:
+                states = f.read().split()
+        except Exception:
+            states = []
+        if "disk" not in states:
+            return {"ok": False, "error": "Hibernate is not enabled on this Linux system."}
+        threading.Timer(0.8, lambda: subprocess.Popen(["systemctl", "hibernate"])).start()
+        return {"ok": True, "action": "hibernate"}
+    if act == "health_status":
+        return get_system_health()
     return {"ok": False, "error": f"Unknown system action '{act}'"}
+
+
+def get_system_health() -> dict:
+    ram_pct, used_gb, total_gb = 0.0, 0.0, 0.0
+    try:
+        meminfo = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    meminfo[parts[0].rstrip(":")] = int(parts[1])
+        total_kb = meminfo.get("MemTotal", 0)
+        avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+        if total_kb > 0:
+            used_kb = max(0, total_kb - avail_kb)
+            ram_pct = round((used_kb / total_kb) * 100, 1)
+            used_gb = round(used_kb / (1024 * 1024), 1)
+            total_gb = round(total_kb / (1024 * 1024), 1)
+    except Exception:
+        pass
+    max_temp = None
+    try:
+        for entry in os.listdir("/sys/class/thermal"):
+            if entry.startswith("thermal_zone"):
+                try:
+                    with open(os.path.join("/sys/class/thermal", entry, "temp"), "r", encoding="utf-8") as f:
+                        val = int(f.read().strip()) / 1000.0
+                    if 10.0 <= val <= 120.0:
+                        max_temp = val if max_temp is None else max(max_temp, val)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    top_app, top_pct = "", 0.0
+    try:
+        ps = subprocess.run(["ps", "-eo", "comm,%mem", "--sort=-%mem"], capture_output=True, text=True, timeout=1.5)
+        lines = (ps.stdout or "").splitlines()
+        if len(lines) >= 2:
+            parts = lines[1].split()
+            if len(parts) >= 2:
+                top_app, top_pct = parts[0], float(parts[1])
+    except Exception:
+        pass
+    res = {"ok": True, "ram_percent": ram_pct, "ram_used_gb": used_gb, "ram_total_gb": total_gb}
+    if max_temp is not None:
+        res["temp_c"] = round(max_temp, 1)
+    if top_app:
+        res["top_ram_app"] = top_app
+        res["top_ram_percent"] = top_pct
+    return res
 
 
 def is_headphone_output() -> bool:
@@ -514,3 +781,58 @@ def restore_ducked_streams(state: dict) -> None:
         except Exception:
             pass
     state.clear()
+
+
+def get_clipboard_text() -> str:
+    env = _gui_env()
+    for cmd in (["xclip", "-selection", "clipboard", "-o"], ["xsel", "-ob"], ["wl-paste", "-n"]):
+        if shutil.which(cmd[0]):
+            try:
+                res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=2.0)
+                if res.returncode == 0:
+                    return res.stdout or ""
+            except Exception:
+                pass
+    return ""
+
+
+def set_clipboard_text(text: str) -> bool:
+    env = _gui_env()
+    for cmd in (["xclip", "-selection", "clipboard"], ["xsel", "-ib"], ["wl-copy"]):
+        if shutil.which(cmd[0]):
+            try:
+                res = subprocess.run(cmd, input=text, env=env, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+                if res.returncode == 0:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def paste_text(text: str) -> dict:
+    clean = str(text or "").strip()
+    if not clean:
+        return {"ok": False, "error": "No text provided to type."}
+    if not set_clipboard_text(clean):
+        return {"ok": False, "error": "Clipboard tool (xclip/xsel/wl-copy) not found."}
+    env = _gui_env()
+    time.sleep(0.05)
+    paste_key = "ctrl+v"
+    try:
+        wid = subprocess.run(["xdotool", "getactivewindow"], env=env, capture_output=True, text=True, timeout=1.0).stdout.strip()
+        if wid:
+            wc = subprocess.run(["xprop", "-id", wid, "WM_CLASS"], env=env, capture_output=True, text=True, timeout=1.0).stdout.lower()
+            if any(t in wc for t in ("terminal", "konsole", "kitty", "alacritty", "xterm", "tilix", "wezterm")):
+                paste_key = "ctrl+shift+v"
+    except Exception:
+        pass
+    subprocess.run(["xdotool", "key", "--clearmodifiers", paste_key], env=env, timeout=2.0)
+    return {"ok": True, "typed": clean, "shortcut": paste_key}
+
+
+def notify(title: str, message: str) -> None:
+    if shutil.which("notify-send"):
+        try:
+            _spawn(["notify-send", "-a", "Aurelius", title, message])
+        except Exception:
+            pass

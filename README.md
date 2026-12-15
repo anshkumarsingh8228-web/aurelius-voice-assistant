@@ -1,32 +1,39 @@
-# Jarvis — Free Hands-Free Gemini Live Voice Assistant (Linux & Windows)
+# Aurelius — Free Hands-Free Gemini Live Voice Assistant (Linux & Windows)
 
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-blue?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Gemini Live](https://img.shields.io/badge/Powered%20by-Gemini%20Live%20API-4285F4?style=flat-square&logo=google&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
 
-Talk to your laptop naturally like a phone call—in English, Hindi, or Hinglish—for **$0 / ₹0** using Google AI Studio's free Gemini Live Native Audio API, an offline low-CPU wake word (**"Jarvis"**), and safe local desktop controls.
+Talk to your laptop naturally like a phone call—in English, Hindi, or Hinglish—for **$0 / ₹0** using Google AI Studio's free Gemini Live Native Audio API, an offline low-CPU wake word (**"Hey Aurelius"**), and safe local desktop controls.
 
 ---
 
 ## Features
-- **Offline, Low-CPU Wake Word (~4% idle CPU):** Single-threaded `Silero VAD` + `Vosk` locally—never streams room audio to the cloud until you say **"Jarvis"**.
+- **Offline, Low-CPU Wake Word (~4% idle CPU):** Single-threaded `Silero VAD` + `Vosk` locally—never streams room audio to the cloud until you say **"Hey Aurelius"**.
 - **Real-Time Native Audio:** Sub-second replies with natural voices (`Puck`, `Aoede`, etc.), interruptible on headphones, and rolling conversation memory across sessions.
 - **Dynamic App Open & Close:** Launches or closes any installed desktop app or Chrome PWA (*Chrome, VS Code, YouTube, WhatsApp, LocalSend, Terminal, Files, etc.*).
 - **Smart YouTube & Browser Control:** Reuses a single browser tab, searches YouTube, plays result #1/#2, matches titles, or plays any creator's **true latest upload** via official YouTube channel RSS.
 - **Split-Screen & System Control:** Tile two apps side-by-side, control volume, mute, brightness, Bluetooth (Linux), screen lock, and clipboard/saved screenshots.
+- **Timers, Alarms, Voice Typing, Copied Links & Quick Notes:** Non-blocking timers/alarms with stop/snooze, clipboard `Ctrl+V` voice typing, clipboard URL opener, and local `./aurelius_data/notes.json` memory.
 
 ---
 
 ## Example Voice Commands
-| Say `"Jarvis"` then... | What happens |
+| Say `"Hey Aurelius"` then... | What happens |
 |---|---|
 | *"Open VS Code on the left and YouTube on the right"* | Auto-launches & snaps both windows side-by-side |
 | *"Play the latest video by CodeWithHarry"* | Resolves official channel RSS & plays newest upload |
 | *"Forward 2 minutes"* / *"Jump to 50%"* | Seeks dynamically inside YouTube |
 | *"Search shoes on Flipkart"* | Opens Flipkart search inside your existing Chrome tab |
+| *"Set a timer for 10 minutes"* / *"Kal subah 5 baje yaad dilana pizza laana hai"* | Schedules persistent timers, alarms, or spoken reminders |
+| *"Type karo: kal subah 9 baje meeting hai"* | Pastes clean dictated text at your active cursor |
+| *"Open copied link"* | Opens the `http/https` URL currently in your clipboard |
+| *"Save note: buy SSD tomorrow"* / *"Mere notes dikhao"* | Saves/searches local notes in `./aurelius_data/notes.json` |
 | *"Take a screenshot"* / *"Save screenshot"* | Copies to clipboard (or saves to `Pictures/Screenshots`) |
-| *"Volume 60%"* / *"Brightness down"* / *"Lock screen"* | Adjusts system audio, display, or locks PC |
+| *"Open my-app in VS Code"* / *"Git status of my-app"* | Opens a project from `projects.json` in VS Code or checks git status |
+| *"Volume 60%"* / *"Bluetooth on/off"* / *"Hotspot on"* / *"Sleep"* | Adjusts audio, Bluetooth, hotspot, locks or suspends PC |
+| *"Laptop ka temperature / RAM kitna hai?"* | Checks RAM usage, top RAM app, and CPU temperature (auto-warns if critical) |
 
 ---
 
@@ -51,7 +58,7 @@ chmod +x install_linux.sh
 git clone https://github.com/anshkumarsingh8228-web/jarvis-voice-assistant.git
 cd jarvis-voice-assistant
 powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
-.\run_jarvis.bat
+.\run_aurelius.bat
 ```
 
 ---
@@ -70,7 +77,7 @@ Optional: copy [`projects.example.json`](projects.example.json) to `projects.jso
 
 ## Security & Privacy
 - Only whitelisted desktop actions run locally—**no** arbitrary shell execution, and **no** files, passwords, or screenshots are ever uploaded.
-- Mic audio stays 100% offline on your device until you say **"Jarvis"**.
+- Mic audio stays 100% offline on your device until you say **"Hey Aurelius"**.
 
 ## License
 [MIT](LICENSE)

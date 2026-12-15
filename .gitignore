@@ -4,6 +4,7 @@
 models/
 history.json
 projects.json
+aurelius_data/
 __pycache__/
 *.pyc
 .venv/

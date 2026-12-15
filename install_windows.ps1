@@ -28,4 +28,4 @@ if (-not (Test-Path "$Dir\.env")) {
 }
 
 Write-Host ""
-Write-Host "Setup complete! Double-click run_jarvis.bat (or run '.\run_jarvis.bat') and say 'Jarvis'!"
+Write-Host "Setup complete! Double-click run_aurelius.bat (or run '.\run_aurelius.bat') and say 'Aurelius'!"
