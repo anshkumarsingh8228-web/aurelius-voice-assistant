@@ -48,17 +48,18 @@ Talk to your laptop naturally like a phone call—in English, Hindi, or Hinglish
 
 ### 2. Install & Run
 
-**Linux (Ubuntu / Mint / Debian / Fedora / Arch — no Git or pip pre-install needed):**
+**Linux (Ubuntu / Mint / Debian / Fedora / Arch — X11 session recommended, no Git or pip pre-install needed):**
 ```bash
 curl -fsSL https://github.com/anshkumarsingh8228-web/aurelius-voice-assistant/archive/refs/heads/main.tar.gz | tar -xz
 cd aurelius-voice-assistant-main
 chmod +x install_linux.sh
 ./install_linux.sh
 ```
-*(Or use `git clone https://github.com/anshkumarsingh8228-web/aurelius-voice-assistant.git && cd aurelius-voice-assistant && chmod +x install_linux.sh && ./install_linux.sh` if Git is installed.)*
+*(No `curl`? Use `wget -qO- https://github.com/anshkumarsingh8228-web/aurelius-voice-assistant/archive/refs/heads/main.tar.gz | tar -xz`. Or use `git clone https://github.com/anshkumarsingh8228-web/aurelius-voice-assistant.git && cd aurelius-voice-assistant && chmod +x install_linux.sh && ./install_linux.sh` if Git is installed.)*
 
 **Windows 10 / 11 (PowerShell — works even without Git or Python pre-installed):**
 ```powershell
+Set-Location $HOME
 Invoke-WebRequest -Uri "https://github.com/anshkumarsingh8228-web/aurelius-voice-assistant/archive/refs/heads/main.zip" -OutFile "$env:TEMP\aurelius.zip"
 Expand-Archive -Path "$env:TEMP\aurelius.zip" -DestinationPath "$PWD" -Force
 Remove-Item "$env:TEMP\aurelius.zip" -Force

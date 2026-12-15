@@ -4,14 +4,14 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 
-echo "==> Installing system dependencies (xdotool, wmctrl, xclip, curl, unzip)..."
+echo "==> Installing system dependencies (xdotool, wmctrl, xclip, portaudio, curl, unzip)..."
 if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update -qq
-    sudo apt-get install -y xdotool wmctrl xclip curl unzip python3-venv python3-pip python3-pyatspi
+    sudo apt-get install -y xdotool wmctrl xclip curl unzip libportaudio2 gnome-screenshot python3-venv python3-pip python3-pyatspi
 elif command -v dnf >/dev/null 2>&1; then
-    sudo dnf install -y xdotool wmctrl xclip curl unzip python3-pip
+    sudo dnf install -y xdotool wmctrl xclip curl unzip portaudio gnome-screenshot python3-pip python3-pyatspi
 elif command -v pacman >/dev/null 2>&1; then
-    sudo pacman -S --needed --noconfirm xdotool wmctrl xclip curl unzip python-pip
+    sudo pacman -S --needed --noconfirm xdotool wmctrl xclip curl unzip portaudio gnome-screenshot python-pip python-atspi
 fi
 
 echo "==> Creating Python virtual environment (.venv)..."
@@ -63,8 +63,13 @@ WantedBy=default.target
 EOF
 
 systemctl --user daemon-reload
-systemctl --user enable --now aurelius-voice.service
-
-echo ""
-echo "Done! Aurelius is running in the background. Just say 'Aurelius'!"
-echo "Logs: journalctl --user -u aurelius-voice.service -f"
+if grep -qE '^GEMINI_API_KEY=.+' "$DIR/.env"; then
+    systemctl --user enable --now aurelius-voice.service
+    echo ""
+    echo "Done! Aurelius is running in the background. Just say 'Hey Aurelius'!"
+    echo "Logs: journalctl --user -u aurelius-voice.service -f"
+else
+    systemctl --user enable aurelius-voice.service
+    echo ""
+    echo "WARNING: GEMINI_API_KEY in $DIR/.env is empty! Add your key, then run: systemctl --user start aurelius-voice.service"
+fi

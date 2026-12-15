@@ -38,6 +38,7 @@ if (-not $PyExe) {
         throw "Python 3.11/3.12 and winget were not found. Please install Python 3.12 from python.org (check 'Add python.exe to PATH') and re-run."
     }
     winget install --id Python.Python.3.12 -e --source winget --silent --accept-package-agreements --accept-source-agreements
+    try { $ErrorActionPreference = "Continue"; winget install --id Microsoft.VCRedist.2015+.x64 -e --source winget --silent --accept-package-agreements --accept-source-agreements *> $null } catch {} finally { $ErrorActionPreference = "Stop"; $global:LASTEXITCODE = 0 }
     $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
     $PyExe = Find-RealPython
     if (-not $PyExe) {
@@ -72,6 +73,13 @@ if (-not (Test-Path "$Dir\.env")) {
 
 Write-Host "==> Enabling automatic Windows startup..."
 & "$Dir\.venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'$Dir'); import platform_windows as pw; res = pw.startup_control('on'); assert res.get('ok'), res"
+
+$hasKey = [bool](Select-String -Path "$Dir\.env" -Pattern "^GEMINI_API_KEY=.+" -Quiet)
+if (-not $hasKey) {
+    Write-Host ""
+    Write-Host "WARNING: GEMINI_API_KEY in $Dir\.env is empty! Add your free key from aistudio.google.com, then run .\run_aurelius.bat." -ForegroundColor Yellow
+    exit 0
+}
 
 Write-Host "==> Starting Aurelius in the background (24/7 mode)..."
 Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%aurelius.py%'" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
