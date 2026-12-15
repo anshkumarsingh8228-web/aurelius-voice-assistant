@@ -27,5 +27,17 @@ if (-not (Test-Path "$Dir\.env")) {
     }
 }
 
+Write-Host "==> Enabling automatic Windows startup..."
+& "$Dir\.venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'$Dir'); import platform_windows as pw; res = pw.startup_control('on'); assert res.get('ok'), res"
+
+Write-Host "==> Starting Aurelius in the background (24/7 mode)..."
+$pyw = "$Dir\.venv\Scripts\pythonw.exe"
+if (Test-Path $pyw) {
+    Start-Process -FilePath $pyw -ArgumentList "aurelius.py" -WorkingDirectory $Dir -WindowStyle Hidden
+} else {
+    Start-Process -FilePath "$Dir\run_aurelius.bat" -WorkingDirectory $Dir -WindowStyle Minimized
+}
+
 Write-Host ""
-Write-Host "Setup complete! Double-click run_aurelius.bat (or run '.\run_aurelius.bat') and say 'Aurelius'!"
+Write-Host "Setup complete! Aurelius is now running 24/7 in the background and will auto-start with Windows."
+Write-Host "Say 'Hey Aurelius' to talk, or say 'startup band karo' anytime to disable auto-start."

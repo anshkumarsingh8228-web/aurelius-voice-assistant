@@ -7,7 +7,7 @@ cd "$DIR"
 echo "==> Installing system dependencies (xdotool, wmctrl, xclip, curl, unzip)..."
 if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update -qq
-    sudo apt-get install -y xdotool wmctrl xclip curl unzip python3-venv python3-pip
+    sudo apt-get install -y xdotool wmctrl xclip curl unzip python3-venv python3-pip python3-pyatspi
 elif command -v dnf >/dev/null 2>&1; then
     sudo dnf install -y xdotool wmctrl xclip curl unzip python3-pip
 elif command -v pacman >/dev/null 2>&1; then

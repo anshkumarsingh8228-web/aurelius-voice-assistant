@@ -167,14 +167,62 @@ def open_app(raw_name: str) -> dict:
     return {"ok": False, "error": f"App '{key}' not found on system."}
 
 
+def _list_open_windows() -> list[dict]:
+    env = _gui_env()
+    res = subprocess.run(["wmctrl", "-lp"], env=env, capture_output=True, text=True, timeout=1.5)
+    items: list[dict] = []
+    for line in (res.stdout or "").splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 5:
+            continue
+        wid, _desk, pid_str, _host, title = parts
+        title = title.strip()
+        if not title:
+            continue
+        app = ""
+        try:
+            wc = subprocess.run(["xprop", "-id", wid, "WM_CLASS"], env=env, capture_output=True, text=True, timeout=0.6).stdout
+            m = re.findall(r'"([^"]+)"', wc)
+            if m:
+                app = m[-1].lower()
+        except Exception:
+            pass
+        if not app and pid_str.isdigit():
+            try:
+                with open(f"/proc/{pid_str}/comm", "r", encoding="utf-8") as f:
+                    app = f.read().strip().lower()
+            except Exception:
+                pass
+        if app in ("nemo-desktop", "xfdesktop", "desktop_window"):
+            continue
+        items.append({"wid": wid, "pid": int(pid_str) if pid_str.isdigit() else 0, "title": title, "app": app or "app"})
+    return items
+
+
 def close_app(raw_name: str) -> dict:
     key = _norm(raw_name)
+    raw_low = str(raw_name or "").strip().lower()
     wc = _resolve_wm_class("google-chrome" if key == "chrome" else key)
     wids = _find_app_windows(key, wc)
     if not wids:
         return {"ok": False, "error": f"{key} is not currently open."}
-    targets = [wids[-1]] if key == "terminal" else wids
     env = _gui_env()
+    if len(wids) > 1 and key != "terminal":
+        by_wid = {item["wid"]: item for item in _list_open_windows()}
+        matches = [by_wid[w] for w in wids if w in by_wid]
+        exact = [m for m in matches if m["title"].lower() == raw_low]
+        if exact:
+            wids = [exact[0]["wid"]]
+        elif len(matches) > 1:
+            wins_info = [{"title": m["title"], "app": m["app"]} for m in matches[:6]]
+            desc = "; ".join(f"{i + 1}) {item['title']}" for i, item in enumerate(wins_info))
+            return {
+                "ok": False,
+                "needs_clarification": True,
+                "open_windows": wins_info,
+                "error": f"Multiple {key} windows are open ({len(matches)}): {desc}. Ask the user which specific window to close.",
+            }
+    targets = [wids[-1]] if key == "terminal" else wids
     for wid in targets:
         subprocess.run(["wmctrl", "-i", "-c", wid], env=env, timeout=1.5)
     return {"ok": True, "closed": key, "windows_closed": len(targets)}
@@ -429,6 +477,9 @@ def media_control(action: str, seconds=None, percent=None, yt_history: list | No
 
 def window_control(action: str, app_name: str = "", second_app: str = "", steps=None, yt_history: list | None = None) -> dict:
     act = action.strip().lower()
+    if act in ("list_open", "list_windows", "open_apps", "list"):
+        items = [{"title": w["title"], "app": w["app"], "minimized": False} for w in _list_open_windows()[:25]]
+        return {"ok": True, "open_windows": items}
     rep = max(1, min(15, int(steps))) if isinstance(steps, (int, float)) else 1
     env = _gui_env()
     if act == "next_workspace":
@@ -444,15 +495,30 @@ def window_control(action: str, app_name: str = "", second_app: str = "", steps=
     }
     if act in browser_keys:
         yt = _youtube_window_id()
-        ch_wids = _find_windows_by_class("google-chrome") or _find_windows_by_class("chromium") or _find_windows_by_class("firefox")
-        all_wids = ([yt] if yt else []) + ch_wids
-        if not all_wids:
-            return {"ok": False, "error": "No browser or YouTube window is currently open."}
-        try:
-            active_dec = int(subprocess.run(["xdotool", "getactivewindow"], env=env, capture_output=True, text=True, timeout=1.0).stdout.strip())
-            target_wid = next((w for w in all_wids if int(w, 16) == active_dec), all_wids[0])
-        except Exception:
-            target_wid = all_wids[0]
+        target_wid = None
+        if act in ("scroll_down", "scroll_up", "scroll_top", "scroll_bottom") and app_name.strip():
+            k_app = _norm(app_name)
+            ws = _find_app_windows(k_app, _resolve_wm_class("google-chrome" if k_app == "chrome" else k_app))
+            if ws:
+                target_wid = ws[-1]
+        if not target_wid:
+            ch_wids = _find_windows_by_class("google-chrome") or _find_windows_by_class("chromium") or _find_windows_by_class("firefox")
+            all_wids = ([yt] if yt else []) + ch_wids
+            if not all_wids and act in ("scroll_down", "scroll_up", "scroll_top", "scroll_bottom"):
+                try:
+                    aw = subprocess.run(["xdotool", "getactivewindow"], env=env, capture_output=True, text=True, timeout=1.0).stdout.strip()
+                    if aw.isdigit():
+                        target_wid = hex(int(aw))
+                except Exception:
+                    pass
+            elif all_wids:
+                try:
+                    active_dec = int(subprocess.run(["xdotool", "getactivewindow"], env=env, capture_output=True, text=True, timeout=1.0).stdout.strip())
+                    target_wid = next((w for w in all_wids if int(w, 16) == active_dec), all_wids[0])
+                except Exception:
+                    target_wid = all_wids[0]
+        if not target_wid:
+            return {"ok": False, "error": "No browser or target window is currently open."}
         subprocess.run(["wmctrl", "-i", "-a", target_wid], env=env, timeout=1.5)
         time.sleep(0.08)
         if act in ("scroll_down", "scroll_up", "scroll_top", "scroll_bottom"):
@@ -607,13 +673,13 @@ def system_control(action: str, value=None, mode: str = "", save_to_disk: bool =
         subprocess.run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"], check=True, timeout=2)
         return {"ok": True, "action": act}
     if act in ("brightness_up", "brightness_down", "brightness_set"):
+        pct = max(0, min(100, int(value) if isinstance(value, (int, float)) else 70)) if act == "brightness_set" else None
         if shutil.which("brightnessctl"):
-            arg = f"{max(5, min(100, int(value or 70)))}%" if act == "brightness_set" else ("+15%" if act == "brightness_up" else "15%-")
+            arg = f"{pct}%" if pct is not None else ("+15%" if act == "brightness_up" else "15%-")
             subprocess.run(["brightnessctl", "set", arg], check=True, timeout=2)
             return {"ok": True, "action": act}
         dest, path, iface = "org.cinnamon.SettingsDaemon.Power", "/org/cinnamon/SettingsDaemon/Power", "org.cinnamon.SettingsDaemon.Power.Screen"
         if act == "brightness_set":
-            pct = max(5, min(100, int(value) if isinstance(value, (int, float)) else 70))
             subprocess.run(["gdbus", "call", "--session", "--dest", dest, "--object-path", path, "--method", f"{iface}.SetPercentage", str(pct)], env=_gui_env(), check=True, timeout=2)
             return {"ok": True, "action": act, "percent": pct}
         m = "StepUp" if act == "brightness_up" else "StepDown"
@@ -682,6 +748,12 @@ def system_control(action: str, value=None, mode: str = "", save_to_disk: bool =
             return {"ok": False, "error": "Hibernate is not enabled on this Linux system."}
         threading.Timer(0.8, lambda: subprocess.Popen(["systemctl", "hibernate"])).start()
         return {"ok": True, "action": "hibernate"}
+    if act == "startup_on":
+        return startup_control("on")
+    if act == "startup_off":
+        return startup_control("off")
+    if act == "startup_status":
+        return startup_control("status")
     if act == "health_status":
         return get_system_health()
     return {"ok": False, "error": f"Unknown system action '{act}'"}
@@ -810,12 +882,20 @@ def set_clipboard_text(text: str) -> bool:
 
 
 def paste_text(text: str) -> dict:
-    clean = str(text or "").strip()
+    env = _gui_env()
+    raw = str(text or "")
+    if raw in ("\n", "\r", "\r\n", "\\n") or raw.strip().lower() in ("enter", "return"):
+        subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], env=env, timeout=2.0)
+        return {"ok": True, "pressed": "enter"}
+    if raw.endswith("\\n"):
+        raw = raw[:-2] + "\n"
+    press_enter = raw.endswith("\n") or raw.endswith("\r")
+    clean = raw.strip()
     if not clean:
         return {"ok": False, "error": "No text provided to type."}
+    prev_clip = get_clipboard_text()
     if not set_clipboard_text(clean):
         return {"ok": False, "error": "Clipboard tool (xclip/xsel/wl-copy) not found."}
-    env = _gui_env()
     time.sleep(0.05)
     paste_key = "ctrl+v"
     try:
@@ -827,6 +907,12 @@ def paste_text(text: str) -> dict:
     except Exception:
         pass
     subprocess.run(["xdotool", "key", "--clearmodifiers", paste_key], env=env, timeout=2.0)
+    if press_enter:
+        time.sleep(0.05)
+        subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], env=env, timeout=1.5)
+    if prev_clip:
+        time.sleep(0.15)
+        set_clipboard_text(prev_clip)
     return {"ok": True, "typed": clean, "shortcut": paste_key}
 
 
@@ -836,3 +922,569 @@ def notify(title: str, message: str) -> None:
             _spawn(["notify-send", "-a", "Aurelius", title, message])
         except Exception:
             pass
+
+
+_APP_SEARCH_SHORTCUTS = {
+    "files": "ctrl+f",
+    "nemo": "ctrl+f",
+    "nautilus": "ctrl+f",
+    "thunar": "ctrl+f",
+    "dolphin": "ctrl+f",
+    "vscode": "ctrl+shift+f",
+    "spotify": "ctrl+k",
+    "discord": "ctrl+k",
+    "slack": "ctrl+k",
+    "telegram": "ctrl+k",
+    "obsidian": "ctrl+o",
+    "notion": "ctrl+k",
+    "whatsapp": "ctrl+alt+slash",
+    "vlc": "ctrl+f",
+}
+
+
+def search_in_app(app_name: str, query: str) -> dict:
+    key = _norm(app_name)
+    q = (query or "").strip()
+    if not q:
+        return open_app(key)
+    env = _gui_env()
+    wids = _find_app_windows(key, _resolve_wm_class("google-chrome" if key == "chrome" else key))
+    if not wids:
+        res = open_app(key)
+        if not res.get("ok"):
+            return res
+        for _ in range(16):
+            time.sleep(0.25)
+            wids = _find_app_windows(key, _resolve_wm_class("google-chrome" if key == "chrome" else key))
+            if wids:
+                break
+    if not wids:
+        return {"ok": False, "error": f"Could not find an open {key} window to search in."}
+    subprocess.run(["wmctrl", "-i", "-a", wids[-1]], env=env, timeout=1.5)
+    time.sleep(0.15)
+    shortcut = _APP_SEARCH_SHORTCUTS.get(key, "ctrl+f")
+    subprocess.run(["xdotool", "key", "--clearmodifiers", shortcut], env=env, timeout=1.5)
+    time.sleep(0.15)
+    subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+a"], env=env, timeout=1.5)
+    prev_clip = get_clipboard_text()
+    if set_clipboard_text(q):
+        time.sleep(0.05)
+        subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+v"], env=env, timeout=1.5)
+        if prev_clip:
+            time.sleep(0.15)
+            set_clipboard_text(prev_clip)
+    else:
+        subprocess.run(["xdotool", "type", "--delay", "10", q], env=env, timeout=2.5)
+    time.sleep(0.1)
+    subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], env=env, timeout=1.5)
+    return {"ok": True, "app": key, "searched": q}
+
+
+def _atspi_list_elements(app_hint: str, max_items: int = 80) -> list[dict]:
+    py_bin = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else "python3"
+    helper = (
+        "import sys, pyatspi\n"
+        "hint = (sys.argv[1] or '').strip().lower()\n"
+        "max_items = int(sys.argv[2])\n"
+        "roles = {'push button','toggle button','menu','menu item','page tab','link','check box','radio button','combo box','text','list item','table cell','icon'}\n"
+        "desk = pyatspi.Registry.getDesktop(0)\n"
+        "apps = [a for a in desk if a and getattr(a, 'name', '')]\n"
+        "if hint:\n"
+        "    exact = [a for a in apps if a.name.lower() == hint]\n"
+        "    apps = exact or [a for a in apps if hint in a.name.lower()] or apps\n"
+        "out = []\n"
+        "def walk(node, depth=0):\n"
+        "    if len(out) >= max_items or depth > 20:\n"
+        "        return\n"
+        "    try:\n"
+        "        if depth > 0:\n"
+        "            st = node.getState()\n"
+        "            if not st.contains(pyatspi.STATE_SHOWING) or not st.contains(pyatspi.STATE_VISIBLE):\n"
+        "                return\n"
+        "        rn = node.getRoleName()\n"
+        "        nm = ' '.join((node.name or '').split())\n"
+        "        if rn in roles and nm:\n"
+        "            comp = node.queryComponent()\n"
+        "            ext = comp.getExtents(pyatspi.DESKTOP_COORDS)\n"
+        "            if ext.width >= 4 and ext.height >= 4 and ext.x >= 0 and ext.y >= 0:\n"
+        "                out.append((rn, int(ext.x + ext.width / 2), int(ext.y + ext.height / 2), nm))\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    try:\n"
+        "        for i in range(node.childCount):\n"
+        "            if len(out) >= max_items: break\n"
+        "            walk(node[i], depth + 1)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "for a in apps[:3]:\n"
+        "    walk(a)\n"
+        "    if out: break\n"
+        "for rn, cx, cy, nm in out:\n"
+        "    print(f'{rn}|{cx}|{cy}|{nm}')\n"
+    )
+    try:
+        res = subprocess.run([py_bin, "-c", helper, app_hint, str(max_items)], env=_gui_env(), capture_output=True, text=True, timeout=6)
+    except Exception:
+        return []
+    items: list[dict] = []
+    if res.returncode != 0:
+        return items
+    for line in (res.stdout or "").splitlines():
+        parts = line.split("|", 3)
+        if len(parts) != 4:
+            continue
+        try:
+            items.append({"type": parts[0], "x": int(parts[1]), "y": int(parts[2]), "name": parts[3].strip()})
+        except ValueError:
+            continue
+    return items
+
+
+def ui_action(action: str, app_name: str = "", target: str = "") -> dict:
+    act = (action or "").strip().lower()
+    env = _gui_env()
+    wins = _list_open_windows()
+    target_win = None
+    if app_name.strip():
+        k = _norm(app_name)
+        wids = _find_app_windows(k, _resolve_wm_class("google-chrome" if k == "chrome" else k))
+        if wids:
+            by_wid = {w["wid"]: w for w in wins}
+            target_win = by_wid.get(wids[-1]) or {"wid": wids[-1], "title": app_name, "app": k}
+    else:
+        try:
+            aw = subprocess.run(["xdotool", "getactivewindow"], env=env, capture_output=True, text=True, timeout=1.0).stdout.strip()
+            if aw.isdigit():
+                aw_hex = hex(int(aw))
+                target_win = next((w for w in wins if int(w["wid"], 16) == int(aw_hex, 16)), None)
+        except Exception:
+            pass
+        if not target_win and wins:
+            target_win = wins[0]
+    if not target_win:
+        return {"ok": False, "error": f"No open window found for '{app_name or 'active window'}'."}
+    subprocess.run(["wmctrl", "-i", "-a", target_win["wid"]], env=env, timeout=1.5)
+    time.sleep(0.15)
+    hint = (target_win.get("app") or app_name or "").strip()
+    elements = _atspi_list_elements(hint)
+    if not elements:
+        return {"ok": False, "window": target_win["title"], "error": f"No accessible UI elements exposed for '{target_win['title']}' on Linux AT-SPI2."}
+    if act in ("list", "list_elements", "inspect"):
+        return {
+            "ok": True,
+            "window": target_win["title"],
+            "count": len(elements),
+            "elements": [{"name": e["name"], "type": e["type"]} for e in elements[:35]],
+        }
+    if act in ("click", "press", "select"):
+        needle = (target or "").strip().lower()
+        if not needle:
+            return {"ok": False, "error": "No target UI element name provided."}
+        best: tuple[tuple[int, int], dict] | None = None
+        for e in elements:
+            en = e["name"].lower()
+            score = 4 if en == needle else (3 if en.startswith(needle) else (2 if needle in en else 0))
+            if not score:
+                continue
+            rank = (score, -len(en))
+            if best is None or rank > best[0]:
+                best = (rank, e)
+        if not best:
+            return {"ok": False, "window": target_win["title"], "error": f"Could not find UI element '{target}' in {target_win['title']}.", "available": [e["name"] for e in elements[:12]]}
+        chosen = best[1]
+        subprocess.run(["xdotool", "mousemove", "--sync", str(chosen["x"]), str(chosen["y"]), "click", "1"], env=env, timeout=2.0)
+        return {"ok": True, "action": "click", "window": target_win["title"], "clicked": chosen["name"], "type": chosen["type"]}
+    return {"ok": False, "error": f"Unknown ui_action '{action}'. Use 'list_elements' or 'click'."}
+
+
+def _resolve_user_folder(location: str) -> str:
+    home = os.path.expanduser("~")
+    loc = (location or "downloads").strip().lower()
+    mapping = {
+        "downloads": os.path.join(home, "Downloads"),
+        "download": os.path.join(home, "Downloads"),
+        "desktop": os.path.join(home, "Desktop"),
+        "documents": os.path.join(home, "Documents"),
+        "docs": os.path.join(home, "Documents"),
+        "pictures": os.path.join(home, "Pictures"),
+        "videos": os.path.join(home, "Videos"),
+        "home": home,
+    }
+    cand = mapping.get(loc)
+    if cand and os.path.isdir(cand):
+        return cand
+    return os.path.join(home, "Downloads") if os.path.isdir(os.path.join(home, "Downloads")) else home
+
+
+def file_action(action: str, target: str = "", location: str = "downloads", content: str = "") -> dict:
+    act = (action or "").strip().lower()
+    base = _resolve_user_folder(location)
+    q = (target or "").strip()
+
+    if act in ("list", "ls"):
+        try:
+            entries = [os.path.join(base, name) for name in os.listdir(base) if not name.startswith(".")]
+            entries.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+            items = [{"name": os.path.basename(p), "type": "folder" if os.path.isdir(p) else "file"} for p in entries[:15]]
+            return {"ok": True, "location": base, "items": items}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    if act == "create_folder":
+        if not q:
+            return {"ok": False, "error": "Provide a folder name to create."}
+        safe = re.sub(r'[<>:"/\\|?*]', "_", q)
+        dest = os.path.join(base, safe)
+        os.makedirs(dest, exist_ok=True)
+        return {"ok": True, "created_folder": dest}
+
+    if act == "create_file":
+        if not q:
+            return {"ok": False, "error": "Provide a file name to create."}
+        safe = re.sub(r'[<>:"/\\|?*]', "_", q)
+        if "." not in safe:
+            safe += ".txt"
+        dest = os.path.join(base, safe)
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write(content or "")
+        return {"ok": True, "created_file": dest}
+
+    matches: list[str] = []
+    q_low = q.lower()
+    for root, dirs, files in os.walk(base):
+        depth = root[len(base):].count(os.sep)
+        if depth > 2:
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in files + dirs:
+            if name.startswith("."):
+                continue
+            if not q_low or q_low in name.lower():
+                matches.append(os.path.join(root, name))
+                if len(matches) >= 30:
+                    break
+        if len(matches) >= 30:
+            break
+
+    if act == "search":
+        matches.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        return {"ok": True, "location": base, "matches": [os.path.basename(p) for p in matches[:12]]}
+
+    if act in ("open_latest", "latest"):
+        files_only = [os.path.join(base, name) for name in os.listdir(base) if not name.startswith(".") and os.path.isfile(os.path.join(base, name))]
+        if not files_only:
+            return {"ok": False, "error": f"No files found in {base}."}
+        newest = max(files_only, key=os.path.getmtime)
+        _spawn(["xdg-open", newest])
+        return {"ok": True, "opened": newest}
+
+    if act == "open":
+        if not matches:
+            return {"ok": False, "error": f"No file or folder matching '{q}' in {base}."}
+        matches.sort(key=lambda p: (0 if os.path.basename(p).lower() == q_low else 1, -os.path.getmtime(p)))
+        _spawn(["xdg-open", matches[0]])
+        return {"ok": True, "opened": matches[0]}
+
+    if act in ("read", "read_file"):
+        file_matches = [p for p in matches if os.path.isfile(p)]
+        if not file_matches:
+            return {"ok": False, "error": f"No file matching '{q}' in {base}."}
+        file_matches.sort(key=lambda p: (0 if os.path.basename(p).lower() == q_low else 1, -os.path.getmtime(p)))
+        chosen = file_matches[0]
+        try:
+            with open(chosen, "r", encoding="utf-8", errors="replace") as f:
+                txt = f.read(850)
+            return {"ok": True, "file": os.path.basename(chosen), "content": txt[:800], "truncated": len(txt) > 800}
+        except Exception as exc:
+            return {"ok": False, "error": f"Could not read '{os.path.basename(chosen)}': {exc}"}
+
+    return {"ok": False, "error": f"Unknown file_action '{action}'."}
+
+
+def startup_control(action: str) -> dict:
+    act = (action or "status").strip().lower()
+    unit = "aurelius-voice.service"
+    unit_file = os.path.join(os.path.expanduser("~"), ".config", "systemd", "user", unit)
+    autostart_dir = os.path.join(os.path.expanduser("~"), ".config", "autostart")
+    desktop_path = os.path.join(autostart_dir, "aurelius.desktop")
+
+    if os.path.exists(unit_file) and shutil.which("systemctl"):
+        if act in ("status", "check"):
+            r = subprocess.run(["systemctl", "--user", "is-enabled", unit], capture_output=True, text=True, timeout=3)
+            enabled = r.returncode == 0 and r.stdout.strip() == "enabled"
+            return {"ok": True, "enabled": enabled, "service": unit}
+        if act in ("on", "enable", "add"):
+            r = subprocess.run(["systemctl", "--user", "enable", unit], capture_output=True, text=True, timeout=4)
+            return {"ok": r.returncode == 0, "enabled": r.returncode == 0, "action": "startup_on", "service": unit}
+        if act in ("off", "disable", "remove"):
+            r = subprocess.run(["systemctl", "--user", "disable", unit], capture_output=True, text=True, timeout=4)
+            return {"ok": r.returncode == 0, "enabled": False, "action": "startup_off", "service": unit}
+        return {"ok": False, "error": f"Unknown startup action '{action}'."}
+
+    if act in ("status", "check"):
+        return {"ok": True, "enabled": os.path.exists(desktop_path), "desktop": desktop_path}
+    if act in ("off", "disable", "remove"):
+        if os.path.exists(desktop_path):
+            os.remove(desktop_path)
+            return {"ok": True, "enabled": False, "action": "startup_off"}
+        return {"ok": True, "enabled": False, "note": "Aurelius was not in Linux autostart."}
+    if act in ("on", "enable", "add"):
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        py_bin = os.path.join(base_dir, ".venv", "bin", "python")
+        if not os.path.exists(py_bin):
+            py_bin = shutil.which("python3") or "python3"
+        os.makedirs(autostart_dir, exist_ok=True)
+        with open(desktop_path, "w", encoding="utf-8") as f:
+            f.write(
+                "[Desktop Entry]\nType=Application\nName=Aurelius Voice Assistant\n"
+                f"Exec={py_bin} {os.path.join(base_dir, 'aurelius.py')}\n"
+                f"Path={base_dir}\nX-GNOME-Autostart-enabled=true\n"
+            )
+        return {"ok": True, "enabled": True, "action": "startup_on", "desktop": desktop_path}
+    return {"ok": False, "error": f"Unknown startup action '{action}'."}
+
+
+def _localsend_cert_pair() -> tuple[str, str] | None:
+    data_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aurelius_data")
+    cert_path = os.path.join(data_dir, "localsend_cert.pem")
+    key_path = os.path.join(data_dir, "localsend_key.pem")
+    if os.path.exists(cert_path) and os.path.exists(key_path):
+        return cert_path, key_path
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+        os.makedirs(data_dir, exist_ok=True)
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Aurelius")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .sign(key, hashes.SHA256())
+        )
+        with open(key_path, "wb") as f:
+            f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        with open(cert_path, "wb") as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+        return cert_path, key_path
+    except Exception:
+        return None
+
+
+def _localsend_cert_fingerprint(cert_path: str) -> str:
+    import hashlib
+    try:
+        with open(cert_path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:32]
+    except Exception:
+        return ""
+
+
+def _localsend_probe_ip(ip: str, timeout: float = 0.35) -> dict | None:
+    import socket
+    import httpx
+    cert_pair = _localsend_cert_pair()
+    port = 53317
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            pass
+    except OSError:
+        return None
+    for proto in ("https", "http"):
+        try:
+            kw: dict = {"timeout": 1.2, "verify": False}
+            if proto == "https" and cert_pair:
+                kw["cert"] = cert_pair
+            with httpx.Client(**kw) as client:
+                r = client.get(f"{proto}://{ip}:{port}/api/localsend/v2/info")
+            if r.status_code == 200:
+                data = r.json()
+                if isinstance(data, dict) and data.get("alias"):
+                    return {
+                        "alias": str(data.get("alias", "")),
+                        "deviceModel": str(data.get("deviceModel", "")),
+                        "deviceType": str(data.get("deviceType", "")),
+                        "ip": ip,
+                        "port": port,
+                        "protocol": proto,
+                    }
+        except Exception:
+            continue
+    return None
+
+
+def _localsend_discover(timeout: float = 1.6) -> list[dict]:
+    import concurrent.futures
+    import json
+    import socket
+    import uuid
+    found: dict[str, dict] = {}
+    local_ips: set[str] = {"127.0.0.1"}
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            local_ips.add(info[4][0])
+    except Exception:
+        pass
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(0.4)
+        payload = json.dumps({
+            "alias": "Aurelius", "version": "2.0", "deviceModel": "Linux", "deviceType": "desktop",
+            "fingerprint": uuid.uuid4().hex[:16], "port": 53317, "protocol": "https", "download": False, "announce": True,
+        }).encode("utf-8")
+        sock.sendto(payload, ("224.0.0.167", 53317))
+        deadline = time.monotonic() + min(1.0, timeout)
+        while time.monotonic() < deadline:
+            try:
+                raw, addr = sock.recvfrom(4096)
+                ip = addr[0]
+                if ip in local_ips:
+                    continue
+                msg = json.loads(raw.decode("utf-8", errors="ignore"))
+                if isinstance(msg, dict) and msg.get("alias"):
+                    found[ip] = {
+                        "alias": str(msg.get("alias", "")),
+                        "deviceModel": str(msg.get("deviceModel", "")),
+                        "deviceType": str(msg.get("deviceType", "")),
+                        "ip": ip,
+                        "port": int(msg.get("port", 53317) or 53317),
+                        "protocol": str(msg.get("protocol", "https") or "https"),
+                    }
+            except socket.timeout:
+                break
+            except Exception:
+                continue
+        sock.close()
+    except Exception:
+        pass
+    arp_ips: list[str] = []
+    try:
+        with open("/proc/net/arp", "r", encoding="utf-8") as f:
+            for line in f.readlines()[1:]:
+                ip = line.split()[0]
+                if ip not in local_ips and ip not in found and ip not in arp_ips:
+                    arp_ips.append(ip)
+    except Exception:
+        pass
+    if arp_ips:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(24, len(arp_ips))) as pool:
+            for res in pool.map(_localsend_probe_ip, arp_ips[:48]):
+                if res and res["ip"] not in found:
+                    found[res["ip"]] = res
+    return list(found.values())
+
+
+def _resolve_localsend_file(file_query: str) -> str | None:
+    q = (file_query or "").strip()
+    if q and os.path.isfile(q):
+        return q
+    dirs = [_resolve_user_folder(loc) for loc in ("downloads", "desktop", "pictures", "documents", "videos")]
+    all_files: list[str] = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            if name.startswith("."):
+                continue
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                all_files.append(p)
+    if not all_files:
+        return None
+    if not q or q.lower() in ("latest", "newest", "recent", "last"):
+        return max(all_files, key=os.path.getmtime)
+    ql = q.lower()
+    matches = [p for p in all_files if ql in os.path.basename(p).lower()]
+    if not matches:
+        return None
+    matches.sort(key=lambda p: (0 if os.path.basename(p).lower() == ql else 1, -os.path.getmtime(p)))
+    return matches[0]
+
+
+def localsend_send(action: str = "send_file", target_device: str = "", file_query: str = "", text: str = "") -> dict:
+    import mimetypes
+    import uuid
+    import httpx
+
+    act = (action or "send_file").strip().lower()
+    devices = _localsend_discover()
+    if act in ("list", "list_devices", "discover", "devices"):
+        if not devices:
+            return {"ok": False, "error": "No nearby LocalSend devices found on Wi-Fi. Make sure LocalSend is open on the target device."}
+        return {"ok": True, "devices": [{"alias": d["alias"], "model": d["deviceModel"], "ip": d["ip"]} for d in devices]}
+    if not devices:
+        return {"ok": False, "error": "No nearby LocalSend devices found on Wi-Fi. Make sure LocalSend is open on the receiving phone/PC on the same network."}
+    chosen = None
+    td = (target_device or "").strip().lower()
+    if td:
+        for d in devices:
+            if td in d["alias"].lower() or td in d["deviceModel"].lower():
+                chosen = d
+                break
+        if not chosen:
+            return {"ok": False, "error": f"Device '{target_device}' not found on LocalSend.", "available_devices": [d["alias"] for d in devices]}
+    elif len(devices) == 1:
+        chosen = devices[0]
+    else:
+        return {
+            "ok": False,
+            "needs_clarification": True,
+            "available_devices": [f"{d['alias']} ({d['deviceModel']})" for d in devices],
+            "error": f"Multiple LocalSend devices found: {', '.join(d['alias'] for d in devices)}. Ask which device to send to.",
+        }
+    is_text = act in ("send_text", "text", "clipboard")
+    if is_text:
+        msg_text = (text or "").strip() or get_clipboard_text().strip()
+        if not msg_text:
+            return {"ok": False, "error": "No text provided and clipboard is empty."}
+        data_bytes = msg_text.encode("utf-8")
+        fid = uuid.uuid4().hex[:12]
+        files_meta = {fid: {"id": fid, "fileName": "message.txt", "size": len(data_bytes), "fileType": "text/plain", "preview": msg_text[:200]}}
+        payload_name = "clipboard/text"
+    else:
+        fpath = _resolve_localsend_file(file_query)
+        if not fpath:
+            return {"ok": False, "error": f"Could not find file '{file_query or 'latest'}' to send."}
+        fid = uuid.uuid4().hex[:12]
+        mime, _ = mimetypes.guess_type(fpath)
+        files_meta = {fid: {"id": fid, "fileName": os.path.basename(fpath), "size": os.path.getsize(fpath), "fileType": mime or "application/octet-stream"}}
+        payload_name = os.path.basename(fpath)
+    cert_pair = _localsend_cert_pair()
+    fp = _localsend_cert_fingerprint(cert_pair[0]) if cert_pair else uuid.uuid4().hex[:16]
+    base_url = f"{chosen['protocol']}://{chosen['ip']}:{chosen['port']}/api/localsend/v2"
+    prep_body = {
+        "info": {"alias": "Aurelius", "version": "2.2", "deviceModel": "Linux", "deviceType": "desktop", "fingerprint": fp or uuid.uuid4().hex[:16], "port": 53317, "protocol": "https", "download": False},
+        "files": files_meta,
+    }
+    try:
+        ckw: dict = {"verify": False, "timeout": 30.0}
+        if chosen["protocol"] == "https" and cert_pair:
+            ckw["cert"] = cert_pair
+        with httpx.Client(**ckw) as client:
+            prep = client.post(f"{base_url}/prepare-upload", json=prep_body)
+            if prep.status_code == 204:
+                return {"ok": True, "sent": payload_name, "to": chosen["alias"], "note": "Text delivered."}
+            if prep.status_code != 200:
+                return {"ok": False, "error": f"{chosen['alias']} rejected or timed out (HTTP {prep.status_code})."}
+            resp_data = prep.json()
+            sid = resp_data.get("sessionId", "")
+            tok = (resp_data.get("files") or {}).get(fid, "")
+            if is_text:
+                up = client.post(f"{base_url}/upload", params={"sessionId": sid, "fileId": fid, "token": tok}, content=data_bytes)
+            else:
+                with open(fpath, "rb") as f:
+                    up = client.post(f"{base_url}/upload", params={"sessionId": sid, "fileId": fid, "token": tok}, content=f.read())
+            if up.status_code not in (200, 204):
+                return {"ok": False, "error": f"Upload failed (HTTP {up.status_code})."}
+            return {"ok": True, "sent": payload_name, "to": chosen["alias"]}
+    except Exception as exc:
+        return {"ok": False, "error": f"LocalSend transfer failed: {exc}"}

@@ -12,9 +12,10 @@ Talk to your laptop naturally like a phone call—in English, Hindi, or Hinglish
 ## Features
 - **Offline, Low-CPU Wake Word (~4% idle CPU):** Single-threaded `Silero VAD` + `Vosk` locally—never streams room audio to the cloud until you say **"Hey Aurelius"**.
 - **Real-Time Native Audio:** Sub-second replies with natural voices (`Puck`, `Aoede`, etc.), interruptible on headphones, and rolling conversation memory across sessions.
-- **Dynamic App Open & Close:** Launches or closes any installed desktop app or Chrome PWA (*Chrome, VS Code, YouTube, WhatsApp, LocalSend, Terminal, Files, etc.*).
+- **Dynamic App, UI & File Control:** Launches or closes any installed desktop app, terminal, or PWA (*Chrome, VS Code, YouTube, WhatsApp, LocalSend, PowerShell/Terminal, Files, etc.*), searches inside open apps, clicks UI buttons/tabs (Windows UIA & Linux AT-SPI2), and manages local files/folders (`Downloads`, `Desktop`, `Documents`).
+- **LocalSend LAN Transfer:** Discovers nearby phones/PCs on the same Wi-Fi and sends your latest file, chosen file, or clipboard text directly via LocalSend.
 - **Smart YouTube, Browser & Media Control:** Reuses a single browser tab, searches YouTube, plays videos by query or a creator's **true latest upload** via official YouTube channel RSS, and supports theater/cinema mode plus cross-app media controls (YouTube, Chrome, Firefox, VLC, Celluloid, MPV).
-- **Split-Screen & System Control:** Tile two apps side-by-side, control volume, mute, brightness, Bluetooth (Linux & Windows), Wi-Fi hotspot, screen lock, sleep, hibernate, RAM/temperature health status, and clipboard/saved screenshots.
+- **Split-Screen & System Control:** Tile two apps side-by-side, control volume, mute, brightness, power profiles, Bluetooth (Linux & Windows), Wi-Fi hotspot, auto-startup on boot, screen lock, sleep, hibernate, RAM/temperature health status, and clipboard/saved screenshots.
 - **Timers, Alarms, Voice Typing, Copied Links & Quick Notes:** Non-blocking timers/alarms with stop/snooze, clipboard `Ctrl+V` voice typing, clipboard URL opener, and local `./aurelius_data/notes.json` memory.
 
 ---
@@ -32,7 +33,9 @@ Talk to your laptop naturally like a phone call—in English, Hindi, or Hinglish
 | *"Save note: buy SSD tomorrow"* / *"Mere notes dikhao"* | Saves/searches local notes in `./aurelius_data/notes.json` |
 | *"Take a screenshot"* / *"Save screenshot"* | Copies to clipboard (or saves to `Pictures/Screenshots`) |
 | *"Open my-app in VS Code"* / *"Git status of my-app"* | Opens a project from `projects.json` in VS Code or checks git status |
-| *"Volume 60%"* / *"Bluetooth on/off"* / *"Hotspot on"* / *"Sleep"* / *"Hibernate"* | Adjusts audio, Bluetooth, hotspot, locks, suspends, or hibernates PC |
+| *"Downloads mein latest file open karo"* / *"Send latest file via LocalSend"* | Opens/manages local files or transfers files/text to nearby Wi-Fi devices |
+| *"Click Install button in Store"* / *"Search inside Files"* | Inspects/clicks UI elements (Windows UIA / Linux AT-SPI2) or searches inside open apps |
+| *"Volume 60%"* / *"Bluetooth on/off"* / *"Hotspot on"* / *"Sleep"* / *"Hibernate"* | Adjusts audio, Bluetooth, hotspot, auto-startup, locks, suspends, or hibernates PC |
 | *"Laptop ka temperature / RAM kitna hai?"* | Checks RAM usage, top RAM app, and CPU temperature (auto-warns if critical) |
 
 ---

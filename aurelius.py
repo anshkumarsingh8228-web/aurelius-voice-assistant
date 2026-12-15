@@ -9,8 +9,10 @@ Aurelius - Free Hands-Free Gemini Live Voice Assistant (Linux & Windows)
 import asyncio
 import collections
 import datetime
+import io
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import queue
 import re
@@ -19,6 +21,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import wave
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -32,11 +35,10 @@ if sys.platform == "win32":
 else:
     import platform_linux as plat
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
-)
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODELS_DIR = os.path.join(BASE_DIR, "models")
@@ -45,6 +47,18 @@ NOTES_PATH = os.path.join(DATA_DIR, "notes.json")
 ALERTS_PATH = os.path.join(DATA_DIR, "alerts.json")
 HISTORY_PATH = os.path.join(BASE_DIR, "history.json")
 PROJECTS_PATH = os.path.join(BASE_DIR, "projects.json")
+
+os.makedirs(DATA_DIR, exist_ok=True)
+_log_handlers: list[logging.Handler] = [
+    RotatingFileHandler(os.path.join(DATA_DIR, "aurelius.log"), maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+]
+if sys.stdout is not None:
+    _log_handlers.append(logging.StreamHandler(sys.stdout))
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=_log_handlers,
+)
 
 INPUT_RATE = 16000
 OUTPUT_RATE = 24000
@@ -75,19 +89,26 @@ INACTIVITY_TIMEOUT_SEC = float(os.environ.get("INACTIVITY_TIMEOUT_SEC", "30"))
 DEFAULT_SAVE_SCREENSHOT = os.environ.get("SCREENSHOT_SAVE", "false").lower() in ("1", "true", "yes")
 
 BASE_SYSTEM_PROMPT = (
-    "You are Aurelius, a fast, friendly live voice buddy on the user's computer. "
-    "LANGUAGE & TONE: Talk naturally like a close friend in everyday Hinglish (Hindi+English mix) or English matching how the user talks—NEVER speak pure/formal Hindi, and avoid forced slang. Keep tool confirmations brief (2-6 words). "
-    "HONESTY: NEVER claim an action succeeded unless its tool returned ok=true; NEVER invent screen items, mouse positions, or window states. "
+    f"You are Aurelius, a fast, friendly live voice buddy on the user's {'Windows' if sys.platform == 'win32' else 'Linux'} computer. "
+    "LANGUAGE & TONE: Always talk naturally like a close friend in everyday Hinglish (Hindi+English mix—only switch to pure English if the user speaks a full English sentence); NEVER speak pure/formal Hindi, and avoid forced slang. Call tools SILENTLY first—NEVER say filler like 'Trying to...' or 'Opening...' before a tool runs—then give ONE brief Hinglish confirmation (2-6 words) ONCE only (never repeat). "
+    "HONESTY & TOOL USE: NEVER claim an action succeeded unless its tool was actually called and returned ok=true. If a tool returns ok=false, clearly tell the user it did not succeed and state the reason from error. Whenever the user asks to open/close an app, open a website/YouTube, search, play, or control anything, you MUST call the matching tool FIRST before speaking; NEVER invent screen items, mouse positions, or window states. "
     "MULTI-COMMAND: Execute ALL commands in the user's request in order before replying. "
-    "RULES: close_app to close (never pass 'close'/'band' to open_web); open_app for apps/PWAs; "
-    "window_control(page_back) for plain 'back karo', media_control(backward/forward) ONLY for timed seek ('10s piche'), media_control(previous) for 'pichhla video'; "
-    "open_web(site='youtube') for YouTube search/'home', play_youtube for topic/creator-latest; "
-    "type_text uses Roman/English letters only (never Devanagari); set_timer/set_alarm/set_reminder support Hinglish times; end_call only on goodbye ('bye', 'so jao')."
+    "RULES: close_app to close (never pass 'close'/'band' to open_web; for terminals pass 'cmd', 'powershell', 'opened_terminal' for the terminal Aurelius opened, or 'terminal'—if close_app reports multiple open terminals, ask the user which one to close instead of guessing); open_app for apps/PWAs (including PowerShell, CMD, LocalSend, Microsoft Store, Settings, etc.); "
+    "open_terminal ONLY when user explicitly asks to open a NEW terminal (NEVER call open_terminal or open_app when user refers to an already-open/active app or terminal—'upar lao', 'samne lao', 'switch karo' = window_control(focus), or use type_text / window_control(list_open) / window_control(scroll_down/up, app_name=...)); "
+    "window_control(page_back) for plain 'back karo', window_control(split_screen, app_name=LEFT_app, second_app=RIGHT_app) auto-opens both apps (always put left window in app_name and right window in second_app!), window_control(tile_left/tile_right, app_name=...) ALWAYS needs app_name (NEVER call tile_left/tile_right with empty app_name, and NEVER call open_app/open_web before split_screen or tile_left/tile_right), window_control(scroll_down/scroll_up, app_name=...) works in any active or named app (always pass app_name when user names a window like PowerShell/YouTube), window_control(list_open) lists open windows (NEVER claim a window is not open without calling list_open first), media_control(backward/forward) ONLY for timed seek ('10s piche'), media_control(previous) for 'pichhla video'; "
+    "open_web(site='youtube', query_or_url='home') for YouTube homepage ('home page pe jao/wapas aao'—NEVER pass empty ''), open_web(site='youtube', query_or_url=...) for YouTube search, open_web(site='microsoft_store', query_or_url=...) for searching inside Microsoft Store, open_web(site='<app_name>', query_or_url=...) to search inside any open/installed app (Spotify, Files, VS Code, WhatsApp, etc.), ui_action(action='click', app_name=..., target=...) to click a button/tab/item inside any open window (or action='list_elements' first if unsure of exact button text), play_youtube for playing a video/creator-latest (when user asks to open YouTube AND play/search a video, call ONLY play_youtube or open_web search—NEVER call open_web(home) before play_youtube); "
+    "type_text uses Roman/English letters only (never Devanagari; pass text='\\n' to press Enter or end text with '\\n' to run a command); brightness_set and volume_set accept 0 to 100 ('zero'=0, 'full'=100—execute directly without asking); set_timer/set_alarm/set_reminder support Hinglish times; when user says 'alarm band karo' / 'timer band karo' / 'stop alarm', call alarm_control(action='stop') directly FIRST (never call list first when stopping, and never assume no alarm is ringing); end_call only on goodbye ('bye', 'so jao')."
 )
 
 YT_HISTORY: list[tuple[str, str]] = []
-WAKE_FOLLOWERS = ("aurelio", "cornelius", "delirious", "elias", "julius", "or really us", "oh really us", "really us", "our alias")
-WAKE_PHRASES = tuple(f"hey {w}" for w in WAKE_FOLLOWERS)
+WAKE_GREETINGS = ("hey", "hi")
+WAKE_FOLLOWERS = (
+    "aurelius", "aurelio", "aurelia", "cornelius", "delirious",
+    "elias", "julius", "or elias", "our elias", "are elias",
+    "or really us", "oh really us", "all really us", "really us",
+    "our alias", "or alias", "are alias",
+)
+WAKE_PHRASES = tuple(f"{g} {w}" for g in WAKE_GREETINGS for w in WAKE_FOLLOWERS)
 
 ALERTS_LOCK = threading.Lock()
 ACTIVE_TIMERS: dict[str, dict] = {}
@@ -107,17 +128,29 @@ class SileroVAD:
         opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
         self.session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
         self.sr = np.array(INPUT_RATE, dtype=np.int64)
+        self._is_v5 = any(i.name == "state" for i in self.session.get_inputs())
         self.reset()
 
     def reset(self) -> None:
-        self.h = np.zeros((2, 1, 64), dtype=np.float32)
-        self.c = np.zeros((2, 1, 64), dtype=np.float32)
+        if self._is_v5:
+            self.state = np.zeros((2, 1, 128), dtype=np.float32)
+            self._context = np.zeros((1, 64), dtype=np.float32)
+        else:
+            self.h = np.zeros((2, 1, 64), dtype=np.float32)
+            self.c = np.zeros((2, 1, 64), dtype=np.float32)
 
     def prob(self, pcm_int16: np.ndarray) -> float:
         audio = (pcm_int16.astype(np.float32) / 32768.0).reshape(1, -1)
-        out, self.h, self.c = self.session.run(
-            None, {"input": audio, "sr": self.sr, "h": self.h, "c": self.c}
-        )
+        if self._is_v5:
+            x = np.concatenate([self._context, audio], axis=1)
+            out, self.state = self.session.run(
+                None, {"input": x, "sr": self.sr, "state": self.state}
+            )
+            self._context = x[:, -64:]
+        else:
+            out, self.h, self.c = self.session.run(
+                None, {"input": audio, "sr": self.sr, "h": self.h, "c": self.c}
+            )
         return float(out[0, 0])
 
 
@@ -155,18 +188,91 @@ def build_system_prompt(history: list[dict[str, str]]) -> str:
     return "\n".join(lines)
 
 
-def play_chime(freq_start=520.0, freq_end=780.0, duration=0.15, blocking=True) -> None:
+_CHIME_WAV_KEEPALIVE = [b""]
+
+
+def _find_duplicate_split(cur_text: str) -> int | None:
+    """Return char index where a repeated confirmation begins, or None."""
+    fixed = re.sub(r"([a-z0-9.!?।])([A-Z])", r"\1 \2", cur_text)
+    parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s*", fixed) if p.strip()]
+    if len(parts) >= 2:
+        prev_sents = parts[:-1]
+        tail = parts[-1]
+        tail_words = re.findall(r"[^\W_]+", tail.lower())
+        if len(tail_words) >= 2:
+            for prev in prev_sents:
+                prev_words = re.findall(r"[^\W_]+", prev.lower())
+                if len(prev_words) < 2:
+                    continue
+                if tail_words[:2] == prev_words[:2] or (
+                    len(tail_words) >= 3 and len(set(tail_words) & set(prev_words)) / len(set(tail_words)) >= 0.65
+                ):
+                    idx = fixed.rfind(tail)
+                    return idx if idx > 0 else len(cur_text) // 2
+
+    # Catch unpunctuated repeats like "Dhruv Rathee ka ... play ho gayaDhruv Rathee ka ..."
+    word_matches = list(re.finditer(r"[^\W_]+", fixed))
+    if len(word_matches) >= 6:
+        words = [m.group(0).lower() for m in word_matches]
+        prefix = words[:3]
+        for i in range(3, len(words) - 2):
+            if words[i : i + 3] == prefix:
+                return min(len(cur_text), word_matches[i].start())
+    return None
+
+
+def _is_duplicate_reply(cur_text: str) -> bool:
+    return _find_duplicate_split(cur_text) is not None
+
+
+def play_chime(
+    freq_start: float = 520.0,
+    freq_end: float = 780.0,
+    duration: float = 0.20,
+    blocking: bool = True,
+    volume: float = 0.35,
+) -> None:
     try:
-        t = np.linspace(0, duration, int(OUTPUT_RATE * duration), False)
-        half = len(t) // 2
-        tone = np.concatenate([
-            np.sin(2 * np.pi * freq_start * t[:half]),
-            np.sin(2 * np.pi * freq_end * t[half:]),
-        ])
-        envelope = np.linspace(1.0, 0.1, len(tone))
-        sd.play((tone * envelope * 0.16).astype(np.float32), samplerate=OUTPUT_RATE, blocking=blocking)
-    except Exception:
-        pass
+        gain = max(0.0, min(1.0, float(volume)))
+        note_dur = max(0.02, float(duration) / 2.0)
+        rate = 44100 if sys.platform == "win32" else OUTPUT_RATE
+
+        def _make_note(freq: float) -> np.ndarray:
+            n = max(1, int(rate * note_dur))
+            t = np.linspace(0.0, note_dur, n, endpoint=False)
+            wave_arr = np.sin(2 * np.pi * freq * t)
+            env = np.linspace(1.0, 0.35, n)
+            fade_in = min(n // 4, int(rate * 0.008))
+            fade_out = min(n // 3, int(rate * 0.015))
+            if fade_in > 0:
+                env[:fade_in] *= np.linspace(0.0, 1.0, fade_in)
+            if fade_out > 0:
+                env[-fade_out:] *= np.linspace(1.0, 0.0, fade_out)
+            return wave_arr * env
+
+        pad = np.zeros(int(rate * 0.04), dtype=np.float32)
+        tone = np.clip(
+            np.concatenate([pad, (_make_note(freq_start) * gain).astype(np.float32), (_make_note(freq_end) * gain).astype(np.float32), pad]),
+            -1.0,
+            1.0,
+        )
+        if sys.platform == "win32":
+            import winsound
+            pcm = (tone * 32767.0).astype(np.int16)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(rate)
+                wf.writeframes(pcm.tobytes())
+            wav_bytes = buf.getvalue()
+            _CHIME_WAV_KEEPALIVE[0] = wav_bytes
+            flags = winsound.SND_MEMORY | (0 if blocking else winsound.SND_ASYNC)
+            winsound.PlaySound(wav_bytes, flags)
+            return
+        sd.play(tone, samplerate=rate, blocking=blocking)
+    except Exception as exc:
+        logging.warning("Chime playback failed: %s", exc)
 
 
 def _fetch_channel_latest_rss(query: str, headers: dict[str, str]) -> list[tuple[str, str]]:
@@ -318,7 +424,7 @@ def _save_alerts_locked() -> None:
 
 
 def _speak_reminder(message: str) -> None:
-    play_chime(587.0, 880.0, duration=0.18, blocking=True)
+    play_chime(587.0, 880.0, duration=0.18, blocking=True, volume=0.30)
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return
@@ -508,6 +614,7 @@ def alarm_control(action: str, snooze_minutes: int = 5) -> dict:
         ALERT_RINGING.clear()
         return set_timer(mins * 60, label=f"{ALERT_RING_LABEL[0]} (Snoozed)")
     if act == "cancel":
+        was_ringing = ALERT_RINGING.is_set()
         ALERT_RINGING.clear()
         with ALERTS_LOCK:
             count = len(ACTIVE_TIMERS)
@@ -515,14 +622,23 @@ def alarm_control(action: str, snooze_minutes: int = 5) -> dict:
                 item["timer"].cancel()
             ACTIVE_TIMERS.clear()
             _save_alerts_locked()
-        return {"ok": True, "action": "cancelled_all", "cancelled": count}
+        res = {"ok": True, "action": "stopped_ringing" if was_ringing and count == 0 else "cancelled_all", "cancelled": count}
+        if was_ringing:
+            res["stopped_ringing"] = True
+            res["label"] = ALERT_RING_LABEL[0]
+        return res
     if act == "list":
         with ALERTS_LOCK:
             items = [
                 {"id": v["id"], "type": v["type"], "label": v["label"], "remaining_sec": max(0, int(v["trigger_at"] - time.time()))}
                 for v in ACTIVE_TIMERS.values()
             ]
-        return {"ok": True, "ringing": ALERT_RINGING.is_set(), "active": items}
+        ringing = ALERT_RINGING.is_set()
+        res = {"ok": True, "ringing": ringing, "active": items}
+        if ringing:
+            res["ringing_label"] = ALERT_RING_LABEL[0]
+            res["status"] = f"RINGING_NOW: '{ALERT_RING_LABEL[0]}' is currently ringing; call alarm_control(action='stop') to stop it."
+        return res
     return {"ok": False, "error": f"Unknown alarm action '{act}'"}
 
 
@@ -603,19 +719,25 @@ def execute_tool(name: str, args: dict) -> dict:
             new_tab = bool(args.get("new_tab", False))
             if site == "youtube" and not q.startswith(("http://", "https://")):
                 return plat.search_youtube(q)
+            if site in ("microsoft_store", "store", "ms_store", "microsoft store") and hasattr(plat, "search_microsoft_store"):
+                return plat.search_microsoft_store(q)
+            if site not in ("google", "", "flipkart", "amazon", "github") and not q.startswith(("http://", "https://")) and hasattr(plat, "search_in_app"):
+                return plat.search_in_app(site, q)
             pwa_hosts = {
-                "gemini": "gemini", "gemini.google.com": "gemini",
+                "gemini": "gemini", "googlegemini": "gemini", "gemini.google.com": "gemini",
                 "chatgpt": "chatgpt", "chatgpt.com": "chatgpt", "chat.openai.com": "chatgpt",
                 "whatsapp": "whatsapp", "web.whatsapp.com": "whatsapp",
                 "youtube": "youtube", "youtube.com": "youtube", "www.youtube.com": "youtube",
                 "instagram": "instagram", "instagram.com": "instagram", "www.instagram.com": "instagram",
                 "github": "github", "github.com": "github",
                 "gmail": "gmail", "mail.google.com": "gmail",
-                "drive": "drive", "drive.google.com": "drive",
+                "drive": "drive", "googledrive": "drive", "drive.google.com": "drive",
             }
             q_clean = re.sub(r"^https?://", "", q.lower()).strip("/")
-            if q_clean in pwa_hosts and site in ("google", "", pwa_hosts[q_clean]):
-                res = plat.open_app(pwa_hosts[q_clean])
+            q_compact = re.sub(r"[\s_-]+", "", q_clean)
+            matched_pwa = pwa_hosts.get(q_clean) or pwa_hosts.get(q_compact)
+            if matched_pwa and site in ("google", "", matched_pwa):
+                res = plat.open_app(matched_pwa)
                 if res.get("ok"):
                     return res
             site_search = {
@@ -664,6 +786,14 @@ def execute_tool(name: str, args: dict) -> dict:
                 steps=args.get("steps"),
                 yt_history=YT_HISTORY,
             )
+        if name == "ui_action":
+            if hasattr(plat, "ui_action"):
+                return plat.ui_action(
+                    str(args.get("action", "click")),
+                    str(args.get("app_name", "")),
+                    str(args.get("target", "")),
+                )
+            return {"ok": False, "error": "UI element automation is currently supported on Windows only."}
         if name == "bluetooth_control":
             return plat.bluetooth_control(str(args.get("action", "connect")), str(args.get("device", "")))
         if name == "project_task":
@@ -688,6 +818,30 @@ def execute_tool(name: str, args: dict) -> dict:
             return plat.paste_text(str(args.get("text", "")))
         if name == "open_copied_link":
             return open_copied_link()
+        if name == "read_clipboard":
+            txt = (plat.get_clipboard_text() or "").strip() if hasattr(plat, "get_clipboard_text") else ""
+            if not txt:
+                return {"ok": False, "error": "Clipboard is empty."}
+            clipped = txt[:600] + ("..." if len(txt) > 600 else "")
+            return {"ok": True, "text": clipped, "truncated": len(txt) > 600}
+        if name == "file_action":
+            if hasattr(plat, "file_action"):
+                return plat.file_action(
+                    str(args.get("action", "")),
+                    str(args.get("target", "")),
+                    str(args.get("location", "downloads")),
+                    str(args.get("content", "")),
+                )
+            return {"ok": False, "error": "File quick-actions are currently supported on Windows only."}
+        if name == "localsend_send":
+            if hasattr(plat, "localsend_send"):
+                return plat.localsend_send(
+                    action=str(args.get("action", "send_file")),
+                    target_device=str(args.get("target_device", "")),
+                    file_query=str(args.get("file_query", "")),
+                    text=str(args.get("text", "")),
+                )
+            return {"ok": False, "error": "LocalSend LAN transfer is currently supported on Windows only."}
         if name == "notes_memory":
             return notes_memory(str(args.get("action", "list")), str(args.get("content", "")), str(args.get("query", "")))
     except Exception as exc:
@@ -696,7 +850,7 @@ def execute_tool(name: str, args: dict) -> dict:
     return {"ok": False, "error": f"Unknown tool '{name}'"}
 
 
-def _contains_wake_word(json_str: str, min_conf: float = 0.55) -> bool:
+def _contains_wake_word(json_str: str, min_conf: float = 0.38) -> bool:
     try:
         data = json.loads(json_str)
         txt = " ".join((data.get("text") or "").lower().split())
@@ -705,8 +859,8 @@ def _contains_wake_word(json_str: str, min_conf: float = 0.55) -> bool:
         words = data.get("result")
         if isinstance(words, list) and words:
             for i, w in enumerate(words):
-                if w.get("word", "").lower() == "hey" and float(w.get("conf", 1.0)) >= 0.45:
-                    tail = words[i + 1 : i + 4]
+                if w.get("word", "").lower() in WAKE_GREETINGS and float(w.get("conf", 1.0)) >= 0.35:
+                    tail = words[i + 1 : i + 5]
                     tail_txt = " ".join(t.get("word", "").lower() for t in tail)
                     if any(tail_txt.startswith(f) for f in WAKE_FOLLOWERS):
                         matched_len = next(len(f.split()) for f in WAKE_FOLLOWERS if tail_txt.startswith(f))
@@ -732,7 +886,7 @@ def wait_for_wake_word(vad: SileroVAD, vosk_rec, stop_flag: list[bool]) -> bool:
     vosk_rec.Reset()
     speech_active = False
     hangover = 0
-    pre_roll: collections.deque[bytes] = collections.deque(maxlen=4)
+    pre_roll: collections.deque[bytes] = collections.deque(maxlen=6)
 
     logging.info("Listening offline (low-CPU) for wake word 'Hey Aurelius'...")
     with sd.InputStream(samplerate=INPUT_RATE, channels=1, dtype="int16", blocksize=1024, callback=callback):
@@ -745,13 +899,13 @@ def wait_for_wake_word(vad: SileroVAD, vosk_rec, stop_flag: list[bool]) -> bool:
             p2 = vad.prob(pcm[LIVE_CHUNK:])
             raw = pcm.tobytes()
 
-            if max(p1, p2) >= 0.42:
+            if max(p1, p2) >= 0.32:
                 if not speech_active:
                     speech_active = True
                     for prev in pre_roll:
                         vosk_rec.AcceptWaveform(prev)
                     pre_roll.clear()
-                hangover = 3
+                hangover = 6
                 if vosk_rec.AcceptWaveform(raw) and _contains_wake_word(vosk_rec.Result()):
                     logging.info("Wake word 'Hey Aurelius' detected!")
                     return True
@@ -788,17 +942,17 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             ),
             types.FunctionDeclaration(
                 name="close_app",
-                description="Close an open app or PWA window.",
+                description="Close an open app, PWA, or specific terminal window (pass 'cmd', 'powershell', 'opened_terminal' for the terminal opened by Aurelius, 'terminal', or the exact window title; if multiple terminals match, returns them so you can ask the user).",
                 parameters=types.Schema(type=types.Type.OBJECT, properties={"app_name": types.Schema(type=types.Type.STRING)}, required=["app_name"]),
             ),
             types.FunctionDeclaration(
                 name="open_terminal",
-                description="Open terminal in home or configured project folder.",
+                description="Open a NEW terminal window in home or configured project folder (ONLY when user explicitly asks for a new terminal; NEVER call before type_text or for an already-open terminal).",
                 parameters=types.Schema(type=types.Type.OBJECT, properties={"target": types.Schema(type=types.Type.STRING)}, required=["target"]),
             ),
             types.FunctionDeclaration(
                 name="open_web",
-                description="Search inside the SAME YouTube window (site='youtube') without closing it, or open URL/search google/flipkart/amazon/github in single tab.",
+                description="Search inside YouTube (site='youtube'), Microsoft Store (site='microsoft_store'), any local app like Spotify/Files/VS Code/WhatsApp (site='<app_name>'), go to YouTube homepage (site='youtube', query_or_url='home' — NEVER leave query_or_url empty when user asks for homepage), or open URL/search google/flipkart/amazon/github in single tab.",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
@@ -807,6 +961,19 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                         "new_tab": types.Schema(type=types.Type.BOOLEAN),
                     },
                     required=["query_or_url"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="ui_action",
+                description="Inspect or click a button, tab, menu, or list item inside any open app: action='list_elements' (lists clickable items) or action='click' (pass target element text, e.g. 'Install', 'Get', 'Send', 'Settings').",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "action": types.Schema(type=types.Type.STRING),
+                        "app_name": types.Schema(type=types.Type.STRING),
+                        "target": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["action"],
                 ),
             ),
             types.FunctionDeclaration(
@@ -836,7 +1003,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             ),
             types.FunctionDeclaration(
                 name="window_control",
-                description="Window/browser: split_screen (app_name, second_app), tile_left, tile_right, focus, minimize, maximize, next_workspace, prev_workspace, page_back, page_forward, refresh, close_tab, scroll_down (steps: 1=small, 3-5=large), scroll_up (steps: 1=small, 3-5=large), scroll_top, scroll_bottom.",
+                description="Window/browser: list_open (list currently open windows/apps), split_screen (app_name=LEFT_window, second_app=RIGHT_window), tile_left (pass app_name), tile_right (pass app_name), focus, minimize, maximize, next_workspace, prev_workspace, page_back, page_forward, refresh, close_tab, scroll_down (pass app_name if user names a window, steps: 1=small, 3-5=large), scroll_up (pass app_name if user names a window, steps: 1=small, 3-5=large), scroll_top, scroll_bottom.",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
@@ -871,7 +1038,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             ),
             types.FunctionDeclaration(
                 name="system_control",
-                description="System actions: volume_up, volume_down, volume_set, mute (ENTIRE system—only when asked 'system mute', NOT for YouTube), unmute, brightness_up, brightness_down, brightness_set, power_profile (mode), hotspot_on, hotspot_off, screenshot (save_to_disk=true to also save file), lock_screen, sleep, hibernate, health_status (RAM & temperature).",
+                description="System actions: volume_up, volume_down, volume_set, mute (ENTIRE system—only when asked 'system mute', NOT for YouTube), unmute, brightness_up, brightness_down, brightness_set, power_profile (mode), hotspot_on, hotspot_off, screenshot (save_to_disk=true to also save file), startup_on (auto-start Aurelius on login/boot), startup_off, startup_status, lock_screen, sleep, hibernate, health_status (RAM & temperature).",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
@@ -903,7 +1070,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             ),
             types.FunctionDeclaration(
                 name="alarm_control",
-                description="Stop, snooze, list, or cancel active alarms, timers, and reminders.",
+                description="Stop (use action='stop' directly whenever user says stop/band alarm or timer—even if ringing), snooze, list, or cancel active alarms, timers, and reminders.",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={"action": types.Schema(type=types.Type.STRING), "snooze_minutes": types.Schema(type=types.Type.INTEGER)},
@@ -921,7 +1088,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             ),
             types.FunctionDeclaration(
                 name="type_text",
-                description="Type/insert spoken text in Roman/English letters only (never Devanagari) directly into whatever window is focused (works in terminals too; handles clipboard automatically, no user copy needed; never call open_terminal/open_app).",
+                description="Type/insert spoken text in Roman/English letters only (never Devanagari) directly into whatever window is focused, or pass '\\n' to press Enter (append '\\n' to submit a command; works in terminals too; never call open_terminal/open_app).",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={"text": types.Schema(type=types.Type.STRING)},
@@ -931,6 +1098,38 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             types.FunctionDeclaration(
                 name="open_copied_link",
                 description="Read clipboard, validate http/https URL, and open it in the browser.",
+            ),
+            types.FunctionDeclaration(
+                name="read_clipboard",
+                description="Read text currently copied in the clipboard (capped at 600 chars) when user asks to read, explain, or translate what they copied.",
+            ),
+            types.FunctionDeclaration(
+                name="file_action",
+                description="Local file/folder helper: list (list files/folders in location), open_latest (open newest file), search (find files), open (open matching file), read_file (read text file up to 800 chars), create_file (pass target filename & optional content), create_folder (make new folder). location: downloads, desktop, documents, pictures, videos, or home.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "action": types.Schema(type=types.Type.STRING),
+                        "target": types.Schema(type=types.Type.STRING),
+                        "location": types.Schema(type=types.Type.STRING),
+                        "content": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["action"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="localsend_send",
+                description="Send a file or text/clipboard to a nearby phone/PC on the same Wi-Fi using LocalSend: action='list_devices', 'send_file' (pass file_query like 'latest' or filename, and optional target_device), or 'send_text' (pass text or leave empty to send clipboard).",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "action": types.Schema(type=types.Type.STRING),
+                        "target_device": types.Schema(type=types.Type.STRING),
+                        "file_query": types.Schema(type=types.Type.STRING),
+                        "text": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["action"],
+                ),
             ),
             types.FunctionDeclaration(
                 name="notes_memory",
@@ -960,7 +1159,6 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
     )
 
     vad.reset()
-    play_chime(520.0, 780.0, blocking=False)
 
     out_buffer: collections.deque[bytes] = collections.deque()
     in_queue: asyncio.Queue[tuple[bytes, np.ndarray]] = asyncio.Queue(maxsize=120)
@@ -978,6 +1176,10 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
         text = " ".join("".join(buf).split()).strip()
         buf.clear()
         if text and text != "<noise>":
+            if role == "assistant":
+                split_at = _find_duplicate_split(text)
+                if split_at:
+                    text = text[:split_at].strip()
             history.append({"role": role, "text": text})
             save_history(history)
 
@@ -1022,6 +1224,8 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
     try:
         if not plat.is_headphone_output():
             plat.duck_other_streams(ducked_state)
+        play_chime(520.0, 780.0, duration=0.20, blocking=True, volume=0.35)
+        last_activity[0] = time.monotonic()
         with (
             sd.InputStream(samplerate=INPUT_RATE, channels=1, dtype="int16", blocksize=LIVE_CHUNK, callback=mic_callback),
             sd.OutputStream(samplerate=OUTPUT_RATE, channels=1, dtype="int16", blocksize=LIVE_CHUNK, callback=spk_callback),
@@ -1050,9 +1254,11 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                     async def sender():
                         speaking = False
                         silent_chunks = 0
+                        burst_chunks = 0
+                        burst_peak = 0
                         barge_in_frames = 0
                         barge_buf: list[bytes] = []
-                        pre_roll: collections.deque[bytes] = collections.deque(maxlen=4)
+                        pre_roll: collections.deque[bytes] = collections.deque(maxlen=8)
                         hp_out = plat.is_headphone_output()
                         last_sink_check = time.monotonic()
                         try:
@@ -1075,6 +1281,8 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                                 if playing_echo and not hp_out:
                                     speaking = False
                                     silent_chunks = 0
+                                    burst_chunks = 0
+                                    burst_peak = 0
                                     barge_in_frames = 0
                                     barge_buf.clear()
                                     pre_roll.clear()
@@ -1082,6 +1290,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                                     continue
 
                                 speech_p = vad.prob(pcm)
+                                chunk_peak = int(np.max(np.abs(pcm))) if pcm.size else 0
                                 if playing_echo and not speaking:
                                     if speech_p >= 0.55:
                                         barge_in_frames += 1
@@ -1092,6 +1301,8 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                                             playback_primed[0] = False
                                             speaking = True
                                             silent_chunks = 0
+                                            burst_chunks = len(barge_buf)
+                                            burst_peak = chunk_peak
                                             last_activity[0] = time.monotonic()
                                             for bc in barge_buf:
                                                 await session.send_realtime_input(audio=types.Blob(data=bc, mime_type="audio/pcm;rate=16000"))
@@ -1102,25 +1313,35 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                                         barge_buf.clear()
                                     continue
 
-                                if speech_p >= 0.28:
+                                if speech_p >= 0.22:
                                     if not speaking:
                                         speaking = True
+                                        burst_chunks = 0
+                                        burst_peak = 0
                                         for prev in pre_roll:
                                             await session.send_realtime_input(audio=types.Blob(data=prev, mime_type="audio/pcm;rate=16000"))
+                                            burst_chunks += 1
                                         pre_roll.clear()
                                     silent_chunks = 0
+                                    burst_chunks += 1
+                                    if chunk_peak > burst_peak:
+                                        burst_peak = chunk_peak
                                     last_activity[0] = time.monotonic()
                                     await session.send_realtime_input(audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000"))
                                 else:
                                     pre_roll.append(data)
                                     if speaking:
                                         silent_chunks += 1
-                                        if silent_chunks <= 12:
+                                        if silent_chunks <= 26:
                                             await session.send_realtime_input(audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000"))
                                         else:
+                                            logging.info("Sent speech burst (%d chunks, peak=%d)", burst_chunks, burst_peak)
                                             speaking = False
                                             silent_chunks = 0
-                                            await session.send_realtime_input(audio_stream_end=True)
+                                            if burst_chunks >= 4 and burst_peak >= 300:
+                                                await session.send_realtime_input(audio_stream_end=True)
+                                            burst_chunks = 0
+                                            burst_peak = 0
                         except asyncio.CancelledError:
                             pass
                         except Exception as exc:
@@ -1129,6 +1350,9 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                             stop_event.set()
 
                     async def receiver():
+                        tool_called_in_turn = False
+                        suppress_dup = False
+                        turn_audio_bytes = 0
                         try:
                             while not stop_event.is_set():
                                 async for response in session.receive():
@@ -1136,6 +1360,9 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                                         break
                                     tool_call = getattr(response, "tool_call", None)
                                     if tool_call and getattr(tool_call, "function_calls", None):
+                                        tool_called_in_turn = True
+                                        suppress_dup = False
+                                        turn_audio_bytes = 0
                                         end_fc = None
                                         responses = []
                                         for fc in tool_call.function_calls:
@@ -1146,6 +1373,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                                                 responses.append(types.FunctionResponse(id=fc.id, name="end_call", response={"status": "ended"}))
                                                 continue
                                             result = await asyncio.to_thread(execute_tool, fname, fargs)
+                                            logging.info("Tool %s(%s) -> %s", fname, fargs, result)
                                             last_activity[0] = time.monotonic()
                                             responses.append(types.FunctionResponse(id=fc.id, name=fname, response=result))
                                         if responses:
@@ -1167,6 +1395,9 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                                         out_buffer.clear()
                                         model_speaking[0] = False
                                         playback_primed[0] = False
+                                        tool_called_in_turn = False
+                                        suppress_dup = False
+                                        turn_audio_bytes = 0
                                     in_tx = getattr(sc, "input_transcription", None)
                                     if in_tx and getattr(in_tx, "text", None):
                                         txt = in_tx.text
@@ -1176,27 +1407,57 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                                     out_tx = getattr(sc, "output_transcription", None)
                                     if out_tx and getattr(out_tx, "text", None):
                                         model_turn_buf.append(out_tx.text)
+                                        if tool_called_in_turn and not suppress_dup:
+                                            cur_tx = " ".join("".join(model_turn_buf).split())
+                                            dup_at = _find_duplicate_split(cur_tx)
+                                            if dup_at:
+                                                suppress_dup = True
+                                                queued = sum(len(c) for c in out_buffer)
+                                                if queued > 0 and turn_audio_bytes > 0 and len(cur_tx) > 0:
+                                                    played = max(0, turn_audio_bytes - queued)
+                                                    target_total = int(turn_audio_bytes * (dup_at / len(cur_tx))) + 9600
+                                                    keep = max(0, target_total - played)
+                                                    trimmed: list[bytes] = []
+                                                    for chunk in list(out_buffer):
+                                                        if keep <= 0:
+                                                            break
+                                                        if len(chunk) <= keep:
+                                                            trimmed.append(chunk)
+                                                            keep -= len(chunk)
+                                                        else:
+                                                            trimmed.append(chunk[:keep])
+                                                            keep = 0
+                                                    out_buffer.clear()
+                                                    out_buffer.extend(trimmed)
                                     mt = getattr(sc, "model_turn", None)
                                     if mt and getattr(mt, "parts", None):
                                         if user_turn_buf:
                                             logging.info("You: %s", "".join(user_turn_buf).strip())
                                             flush_turn("user", user_turn_buf)
-                                        for part in mt.parts:
-                                            inline = getattr(part, "inline_data", None)
-                                            if inline and getattr(inline, "data", None):
-                                                model_speaking[0] = True
-                                                out_buffer.append(inline.data)
-                                                last_activity[0] = time.monotonic()
+                                        if not suppress_dup:
+                                            for part in mt.parts:
+                                                inline = getattr(part, "inline_data", None)
+                                                if inline and getattr(inline, "data", None):
+                                                    model_speaking[0] = True
+                                                    turn_audio_bytes += len(inline.data)
+                                                    out_buffer.append(inline.data)
+                                                    last_activity[0] = time.monotonic()
                                     if getattr(sc, "turn_complete", False):
                                         model_speaking[0] = False
+                                        tool_called_in_turn = False
+                                        suppress_dup = False
+                                        turn_audio_bytes = 0
                                         if model_turn_buf:
-                                            logging.info("Aurelius: %s", "".join(model_turn_buf).strip())
+                                            raw_out = " ".join("".join(model_turn_buf).split()).strip()
+                                            split_at = _find_duplicate_split(raw_out)
+                                            clean_out = raw_out[:split_at].strip() if split_at else raw_out
+                                            logging.info("Aurelius: %s", clean_out)
                                             flush_turn("assistant", model_turn_buf)
                         except asyncio.CancelledError:
                             pass
                         except Exception as exc:
                             logging.warning("Live receiver ended: %s", exc)
-                            if attempt == 0 and "1011" in str(exc):
+                            if attempt == 0 and ("1011" in str(exc) or "1006" in str(exc)):
                                 reconnect[0] = True
                         finally:
                             flush_turn("user", user_turn_buf)
@@ -1225,7 +1486,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
     finally:
         plat.restore_ducked_streams(ducked_state)
 
-    play_chime(660.0, 440.0)
+    play_chime(660.0, 440.0, duration=0.18, volume=0.25)
 
 
 def main() -> None:
@@ -1243,10 +1504,10 @@ def main() -> None:
     vosk.SetLogLevel(-1)
     vosk_model = vosk.Model(vosk_dir)
     wake_grammar = json.dumps([
-        "hey aurelio", "hey cornelius", "hey delirious", "hey elias", "hey julius",
-        "hey or really us", "hey oh really us", "hey really us", "hey our alias",
-        "aurelio", "cornelius", "delirious", "serious", "curious", "various", "really", "us",
-        "hey", "hello", "yes", "no", "okay", "what", "how", "why", "this", "that", "there",
+        *WAKE_PHRASES,
+        "aurelius", "aurelio", "aurelia", "cornelius", "delirious", "elias", "julius",
+        "serious", "curious", "various", "really", "us", "alias", "or", "oh", "all", "our",
+        "hey", "hi", "hello", "yes", "no", "okay", "what", "how", "why", "this", "that", "there",
         "where", "you", "are", "they", "we", "good", "bad", "nice", "please", "thanks",
         "sorry", "right", "now", "later", "open", "close", "video", "youtube", "scroll",
         "back", "play", "stop", "is", "[unk]",
@@ -1265,9 +1526,11 @@ def main() -> None:
     load_saved_alerts()
     threading.Thread(target=_health_monitor_loop, args=(stop_flag,), daemon=True).start()
 
+    start_active = "--active" in sys.argv
     while not stop_flag[0]:
         try:
-            if wait_for_wake_word(vad, vosk_rec, stop_flag):
+            if start_active or wait_for_wake_word(vad, vosk_rec, stop_flag):
+                start_active = False
                 asyncio.run(run_live_session(api_key, vad, stop_flag))
                 time.sleep(0.4)
         except KeyboardInterrupt:
