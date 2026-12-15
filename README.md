@@ -48,21 +48,24 @@ Talk to your laptop naturally like a phone call—in English, Hindi, or Hinglish
 
 ### 2. Install & Run
 
-**Linux (Ubuntu / Mint / Debian / Fedora / Arch):**
+**Linux (Ubuntu / Mint / Debian / Fedora / Arch — no Git or pip pre-install needed):**
 ```bash
-git clone https://github.com/anshkumarsingh8228-web/aurelius-voice-assistant.git
-cd aurelius-voice-assistant
+curl -fsSL https://github.com/anshkumarsingh8228-web/aurelius-voice-assistant/archive/refs/heads/main.tar.gz | tar -xz
+cd aurelius-voice-assistant-main
 chmod +x install_linux.sh
 ./install_linux.sh
 ```
+*(Or use `git clone https://github.com/anshkumarsingh8228-web/aurelius-voice-assistant.git && cd aurelius-voice-assistant && chmod +x install_linux.sh && ./install_linux.sh` if Git is installed.)*
 
-**Windows 10 / 11 (PowerShell — Python 3.11 / 3.12 recommended):**
+**Windows 10 / 11 (PowerShell — works even without Git or Python pre-installed):**
 ```powershell
-git clone https://github.com/anshkumarsingh8228-web/aurelius-voice-assistant.git
-cd aurelius-voice-assistant
+Invoke-WebRequest -Uri "https://github.com/anshkumarsingh8228-web/aurelius-voice-assistant/archive/refs/heads/main.zip" -OutFile "$env:TEMP\aurelius.zip"
+Expand-Archive -Path "$env:TEMP\aurelius.zip" -DestinationPath "$PWD" -Force
+Remove-Item "$env:TEMP\aurelius.zip" -Force
+Set-Location .\aurelius-voice-assistant-main
 powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
-.\run_aurelius.bat
 ```
+*(Automatically installs Python 3.12 via `winget` if missing, sets up `.venv` and offline models, enables Windows auto-startup, and starts Aurelius in the background. You can also run `.\run_aurelius.bat` anytime to launch it in a console window.)*
 
 ---
 
