@@ -86,18 +86,18 @@ _load_dotenv()
 MODEL_ID = os.environ.get("GEMINI_LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
 VOICE_NAME = os.environ.get("VOICE_NAME", "Puck")
 INACTIVITY_TIMEOUT_SEC = float(os.environ.get("INACTIVITY_TIMEOUT_SEC", "90"))
-DEFAULT_SAVE_SCREENSHOT = os.environ.get("SCREENSHOT_SAVE", "false").lower() in ("1", "true", "yes")
+DEFAULT_SAVE_SCREENSHOT = os.environ.get("SCREENSHOT_SAVE", "true").lower() in ("1", "true", "yes")
 
 BASE_SYSTEM_PROMPT = (
     f"You are Aurelius, a fast, friendly live voice buddy on the user's {'Windows' if sys.platform == 'win32' else 'Linux'} computer. "
     "LANGUAGE & TONE: Talk naturally like a close friend, matching the user's language (English -> English, Hindi/Hinglish -> everyday Hinglish mix); NEVER speak pure/formal Hindi, and avoid forced slang. Call tools SILENTLY first—NEVER say filler like 'Trying to...' or 'Opening...' before a tool runs—then give ONE brief confirmation (2-6 words) in the user's language ONCE only (never repeat). "
-    "HONESTY & TOOL USE: NEVER claim an action succeeded unless its tool was actually called and returned ok=true. If a tool returns ok=false, clearly tell the user it did not succeed and state the reason from error. Whenever the user asks to open/close an app, open a website/YouTube, search, play, or control anything, you MUST call the matching tool FIRST before speaking; NEVER invent screen items, mouse positions, or window states. "
+    "HONESTY & TOOL USE: NEVER claim an action succeeded or say 'searching / opened / closed / not open' unless its tool was actually called in this turn and returned ok=true. If a tool returns ok=false, clearly tell the user it did not succeed and state the reason from error. Whenever the user asks to open/close an app, open a website/YouTube, search, play, or control anything, you MUST call the matching tool FIRST before speaking; ALWAYS call window_control(list_open) before claiming what is open; NEVER invent screen items, mouse positions, or window states. "
     "MULTI-COMMAND: Execute ALL commands in the user's request in order before replying. "
-    "RULES: close_app to close (never pass 'close'/'band' to open_web; for terminals pass 'cmd', 'powershell', 'opened_terminal' for the terminal Aurelius opened, or 'terminal'—if close_app reports multiple open terminals, ask the user which one to close instead of guessing); open_app for apps/PWAs (including PowerShell, CMD, LocalSend, Microsoft Store, Settings, etc.); "
-    "open_terminal ONLY when user explicitly asks to open a NEW terminal (NEVER call open_terminal or open_app when user refers to an already-open/active app or terminal—'upar lao', 'samne lao', 'switch karo' = window_control(focus), or use type_text / window_control(list_open) / window_control(scroll_down/up, app_name=...)); "
-    "window_control(page_back) for plain 'back karo', window_control(split_screen, app_name=LEFT_app, second_app=RIGHT_app) auto-opens both apps (always put left window in app_name and right window in second_app!), window_control(tile_left/tile_right, app_name=...) ALWAYS needs app_name (NEVER call tile_left/tile_right with empty app_name, and NEVER call open_app/open_web before split_screen or tile_left/tile_right), window_control(scroll_down/scroll_up, app_name=...) works in any active or named app (always pass app_name when user names a window like PowerShell/YouTube), window_control(list_open) lists open windows (NEVER claim a window is not open without calling list_open first), media_control(backward/forward) ONLY for timed seek ('10s piche'), media_control(previous) for 'pichhla video'; "
-    "open_web(site='youtube', query_or_url='home') for YouTube homepage ('home page pe jao/wapas aao'—NEVER pass empty ''), open_web(site='youtube', query_or_url=...) for YouTube search, open_web(site='microsoft_store', query_or_url=...) for searching inside Microsoft Store, open_web(site='<app_name>', query_or_url=...) to search inside any open/installed app (Spotify, Files, VS Code, WhatsApp, etc.), ui_action(action='click', app_name=..., target=...) to click a button/tab/item inside any open window (or action='list_elements' first if unsure of exact button text), play_youtube for playing a video/creator-latest (when user asks to open YouTube AND play/search a video, call ONLY play_youtube or open_web search—NEVER call open_web(home) before play_youtube); "
-    "type_text uses Roman/English letters only (never Devanagari; pass text='\\n' to press Enter or end text with '\\n' to run a command); brightness_set and volume_set accept 0 to 100 ('zero'=0, 'full'=100—execute directly without asking); set_timer/set_alarm/set_reminder support Hinglish times; when user says 'alarm band karo' / 'timer band karo' / 'stop alarm', call alarm_control(action='stop') directly FIRST (never call list first when stopping, and never assume no alarm is ringing); end_call only on goodbye ('bye', 'so jao')."
+    "RULES: close_app to close apps/PWAs/windows (use window_control(close_tab) ONLY for browser tabs, never for Files/desktop apps; never pass 'close'/'band' to open_web; when closing without an app name or if multiple windows match, ask the user which one); open_app reuses an already-open window by default unless new_window=true; refuse any request to delete files for safety reasons; "
+    "open_terminal (never pass open_terminal to window_control) reuses an open terminal for 'home'/'current'/'existing' or opens a new one when requested; NEVER call open_terminal/open_app when user refers to focusing an already-open window ('upar lao', 'samne lao', 'switch karo' = window_control(focus)); "
+    "window_control(page_back) for plain 'back karo', window_control(split_screen, app_name=LEFT_app, second_app=RIGHT_app) auto-opens both apps (always put left window in app_name and right window in second_app!), window_control(tile_left/tile_right, app_name=...) ALWAYS needs app_name (NEVER call tile_left/tile_right with empty app_name, and NEVER call open_app/open_web before split_screen or tile_left/tile_right), window_control(scroll_down/scroll_up, app_name=...) works in any active or named app (always pass app_name when user names a window like PowerShell/YouTube), window_control(list_open) lists open windows, media_control(backward/forward) ONLY for timed seek ('10s piche'), media_control(previous) for 'pichhla video'; "
+    "open_web(site='youtube', query_or_url='home') for YouTube homepage ('home page pe jao/wapas aao'—NEVER pass empty ''), open_web(site='youtube', query_or_url=...) for YouTube search, open_web(site='microsoft_store', query_or_url=...) for searching inside Microsoft Store, open_web(site='<app_name>', query_or_url=...) to search inside any open/installed app (Spotify, Files, VS Code, WhatsApp, etc.), ui_action(action='click', app_name=..., target=...) to click a button/tab/item inside any open app (or action='list_elements' first if unsure), play_youtube for playing a video/creator-latest (when user asks to open YouTube AND play/search a video, call ONLY play_youtube or open_web search—NEVER call open_web(home) before play_youtube); "
+    "type_text uses Roman/English letters only (never Devanagari; pass '\\n' for Enter ONLY when user explicitly says to press Enter/run/send—NEVER append '\\n' when pasting plain text/notes); when user asks to paste/write a summary or noticed problems into terminal/editor, summarize concisely in plain English/Roman text and call type_text directly (never refuse); brightness_set and volume_set accept 0 to 100 ('zero'=0, 'full'=100—execute directly without asking); set_timer/set_alarm/set_reminder support Hinglish times; when user says 'alarm band karo' / 'timer band karo' / 'stop alarm', call alarm_control(action='stop') directly FIRST (never call list first when stopping, and never assume no alarm is ringing); end_call only on goodbye ('bye', 'so jao')."
 )
 
 YT_HISTORY: list[tuple[str, str]] = []
@@ -174,12 +174,21 @@ def save_history(history: list[dict[str, str]]) -> None:
         pass
 
 
-def build_system_prompt(history: list[dict[str, str]]) -> str:
+def build_system_prompt(history: list[dict[str, str]], speaker_mode: bool = False) -> str:
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
     header = f"{BASE_SYSTEM_PROMPT}\nCurrent local time: {now_str}"
+    if speaker_mode:
+        header += (
+            "\nAudio output: Speakers (voice mid-interruption is disabled on speakers). "
+            "Never warn during normal chat; ONLY when starting a story or detailed explanation (>3 sentences), "
+            "first tell the user naturally in 1 short line that mid-way interruption is only possible on headphones/earphones."
+        )
     if not history:
         return header
-    lines = [header, "\nRecent conversation context:"]
+    lines = [
+        header,
+        "\nRecent conversation context (past memory ONLY—for current apps, windows, Bluetooth, alarms, or files ALWAYS call live tools and trust live tool output over this history):",
+    ]
     for item in history[-6:]:
         role = "User" if item.get("role") == "user" else "Aurelius"
         txt = (item.get("text") or "").strip()
@@ -706,7 +715,11 @@ def notes_memory(action: str, content: str = "", query: str = "") -> dict:
 def execute_tool(name: str, args: dict) -> dict:
     try:
         if name == "open_app":
-            return plat.open_app(str(args.get("app_name", "")))
+            new_win = bool(args.get("new_window", False))
+            try:
+                return plat.open_app(str(args.get("app_name", "")), new_window=new_win)
+            except TypeError:
+                return plat.open_app(str(args.get("app_name", "")))
         if name == "close_app":
             return plat.close_app(str(args.get("app_name", "")))
         if name == "open_terminal":
@@ -717,6 +730,8 @@ def execute_tool(name: str, args: dict) -> dict:
             q = str(args.get("query_or_url", "")).strip()
             site = str(args.get("site", "google")).strip().lower()
             new_tab = bool(args.get("new_tab", False))
+            if site in ("chrome", "browser", "edge"):
+                site = "google"
             if site == "youtube" and not q.startswith(("http://", "https://")):
                 return plat.search_youtube(q)
             if site in ("microsoft_store", "store", "ms_store", "microsoft store") and hasattr(plat, "search_microsoft_store"):
@@ -850,7 +865,7 @@ def execute_tool(name: str, args: dict) -> dict:
     return {"ok": False, "error": f"Unknown tool '{name}'"}
 
 
-def _contains_wake_word(json_str: str, min_conf: float = 0.38) -> bool:
+def _contains_wake_word(json_str: str, min_conf: float = 0.36) -> bool:
     try:
         data = json.loads(json_str)
         txt = " ".join((data.get("text") or "").lower().split())
@@ -859,7 +874,7 @@ def _contains_wake_word(json_str: str, min_conf: float = 0.38) -> bool:
         words = data.get("result")
         if isinstance(words, list) and words:
             for i, w in enumerate(words):
-                if w.get("word", "").lower() in WAKE_GREETINGS and float(w.get("conf", 1.0)) >= 0.35:
+                if w.get("word", "").lower() in WAKE_GREETINGS and float(w.get("conf", 1.0)) >= 0.42:
                     tail = words[i + 1 : i + 5]
                     tail_txt = " ".join(t.get("word", "").lower() for t in tail)
                     if any(tail_txt.startswith(f) for f in WAKE_FOLLOWERS):
@@ -869,6 +884,16 @@ def _contains_wake_word(json_str: str, min_conf: float = 0.38) -> bool:
                             return True
             return False
         return True
+    except Exception:
+        return False
+
+
+def _contains_partial_wake_word(json_str: str) -> bool:
+    try:
+        part = " ".join((json.loads(json_str).get("partial") or "").lower().split())
+        if not part:
+            return False
+        return any(part == p or part.endswith(" " + p) for p in WAKE_PHRASES)
     except Exception:
         return False
 
@@ -886,7 +911,7 @@ def wait_for_wake_word(vad: SileroVAD, vosk_rec, stop_flag: list[bool]) -> bool:
     vosk_rec.Reset()
     speech_active = False
     hangover = 0
-    pre_roll: collections.deque[bytes] = collections.deque(maxlen=6)
+    pre_roll: collections.deque[bytes] = collections.deque(maxlen=8)
 
     logging.info("Listening offline (low-CPU) for wake word 'Hey Aurelius'...")
     with sd.InputStream(samplerate=INPUT_RATE, channels=1, dtype="int16", blocksize=1024, callback=callback):
@@ -899,20 +924,28 @@ def wait_for_wake_word(vad: SileroVAD, vosk_rec, stop_flag: list[bool]) -> bool:
             p2 = vad.prob(pcm[LIVE_CHUNK:])
             raw = pcm.tobytes()
 
-            if max(p1, p2) >= 0.32:
+            if max(p1, p2) >= 0.26:
                 if not speech_active:
                     speech_active = True
                     for prev in pre_roll:
                         vosk_rec.AcceptWaveform(prev)
                     pre_roll.clear()
-                hangover = 6
-                if vosk_rec.AcceptWaveform(raw) and _contains_wake_word(vosk_rec.Result()):
-                    logging.info("Wake word 'Hey Aurelius' detected!")
+                hangover = 5
+                if vosk_rec.AcceptWaveform(raw):
+                    if _contains_wake_word(vosk_rec.Result()):
+                        logging.info("Wake word 'Hey Aurelius' detected!")
+                        return True
+                elif _contains_partial_wake_word(vosk_rec.PartialResult()):
+                    logging.info("Wake word 'Hey Aurelius' detected (fast)!")
                     return True
             elif speech_active:
                 hangover -= 1
-                if vosk_rec.AcceptWaveform(raw) and _contains_wake_word(vosk_rec.Result()):
-                    logging.info("Wake word 'Hey Aurelius' detected!")
+                if vosk_rec.AcceptWaveform(raw):
+                    if _contains_wake_word(vosk_rec.Result()):
+                        logging.info("Wake word 'Hey Aurelius' detected!")
+                        return True
+                elif _contains_partial_wake_word(vosk_rec.PartialResult()):
+                    logging.info("Wake word 'Hey Aurelius' detected (fast)!")
                     return True
                 if hangover <= 0:
                     if _contains_wake_word(vosk_rec.FinalResult()):
@@ -930,24 +963,31 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
     from google.genai import types
 
     history = load_history()
-    system_prompt = build_system_prompt(history)
+    system_prompt = build_system_prompt(history, speaker_mode=not plat.is_headphone_output())
 
     tools = types.Tool(
         function_declarations=[
             types.FunctionDeclaration(name="end_call", description="End voice call after YouTube playback or goodbye."),
             types.FunctionDeclaration(
                 name="open_app",
-                description="Open any installed app or PWA.",
-                parameters=types.Schema(type=types.Type.OBJECT, properties={"app_name": types.Schema(type=types.Type.STRING)}, required=["app_name"]),
+                description="Open or focus an app/PWA (reuses existing window by default unless new_window=true).",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "app_name": types.Schema(type=types.Type.STRING),
+                        "new_window": types.Schema(type=types.Type.BOOLEAN),
+                    },
+                    required=["app_name"],
+                ),
             ),
             types.FunctionDeclaration(
                 name="close_app",
-                description="Close an open app, PWA, or specific terminal window (pass 'cmd', 'powershell', 'opened_terminal' for the terminal opened by Aurelius, 'terminal', or the exact window title; if multiple terminals match, returns them so you can ask the user).",
+                description="Close an open app, PWA, or specific window (ask if multiple windows match or no app name given with 2+ open).",
                 parameters=types.Schema(type=types.Type.OBJECT, properties={"app_name": types.Schema(type=types.Type.STRING)}, required=["app_name"]),
             ),
             types.FunctionDeclaration(
                 name="open_terminal",
-                description="Open a NEW terminal window in home or configured project folder (ONLY when user explicitly asks for a new terminal; NEVER call before type_text or for an already-open terminal).",
+                description="Focus existing terminal for 'home'/'current'/'existing', or open a NEW terminal window in home/project folder.",
                 parameters=types.Schema(type=types.Type.OBJECT, properties={"target": types.Schema(type=types.Type.STRING)}, required=["target"]),
             ),
             types.FunctionDeclaration(
@@ -990,7 +1030,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             ),
             types.FunctionDeclaration(
                 name="media_control",
-                description="Video/media across YouTube/Chrome/Firefox/VLC/Celluloid/MPV: play_pause, next, previous, forward (seconds), backward (seconds), jump_start, jump_end, jump_percent (percent), fullscreen, theater (cinema mode), mute_tab.",
+                description="Video/media across YouTube/Chrome/Firefox/VLC/Celluloid/MPV: play_pause, next, previous, forward (seconds), backward (seconds), jump_start, jump_end, jump_percent (percent), fullscreen, theater (cinema mode), mute_tab, volume_up, volume_down.",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
@@ -1029,7 +1069,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             ),
             types.FunctionDeclaration(
                 name="bluetooth_control",
-                description="Bluetooth: power_on, power_off, connect (device), disconnect (device).",
+                description="Bluetooth: power_on, power_off, list_devices, connect (device), disconnect (device).",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={"action": types.Schema(type=types.Type.STRING), "device": types.Schema(type=types.Type.STRING)},
@@ -1105,7 +1145,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             ),
             types.FunctionDeclaration(
                 name="file_action",
-                description="Local file/folder helper: list (list files/folders in location), open_latest (open newest file), search (find files), open (open matching file), read_file (read text file up to 800 chars), create_file (pass target filename & optional content), create_folder (make new folder). location: downloads, desktop, documents, pictures, videos, or home.",
+                description="Local file/folder helper: list, open_latest, search, open, read_file, create_file, create_folder (never delete files—refuse deletion for safety). location: downloads, desktop, documents, pictures, screenshots, videos, or home.",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
@@ -1119,7 +1159,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             ),
             types.FunctionDeclaration(
                 name="localsend_send",
-                description="Send a file or text/clipboard to a nearby phone/PC on the same Wi-Fi using LocalSend: action='list_devices', 'send_file' (pass file_query like 'latest' or filename, and optional target_device), or 'send_text' (pass text or leave empty to send clipboard).",
+                description="Send a file or text/clipboard to a nearby phone/PC on the same Wi-Fi using LocalSend: action='list_devices', 'send_file' (pass file_query like 'screenshot', 'latest', or filename, and optional target_device), or 'send_text' (pass text or leave empty to send clipboard).",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
@@ -1244,7 +1284,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                 config = types.LiveConnectConfig(
                     response_modalities=["AUDIO"],
                     speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE_NAME))),
-                    system_instruction=types.Content(parts=[types.Part.from_text(text=build_system_prompt(history))]),
+                    system_instruction=types.Content(parts=[types.Part.from_text(text=system_prompt)]),
                     thinking_config=types.ThinkingConfig(thinking_budget=0),
                     tools=[tools],
                     input_audio_transcription=types.AudioTranscriptionConfig(),
@@ -1277,7 +1317,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                                         plat.duck_other_streams(ducked_state)
                                     last_sink_check = now
 
-                                playing_echo = model_speaking[0] or bool(out_buffer) or (now - last_playback_ts[0] < 0.50)
+                                playing_echo = model_speaking[0] or bool(out_buffer) or (now - last_playback_ts[0] < 0.70)
                                 if playing_echo and not hp_out:
                                     speaking = False
                                     silent_chunks = 0

@@ -529,10 +529,18 @@ def _activate_window(w) -> None:
         pass
 
 
-def open_app(raw_name: str) -> dict:
+_LAST_SCREENSHOT_PATH = [""]
+
+
+def open_app(raw_name: str, new_window: bool = False) -> dict:
     key = _norm(raw_name)
     if not key:
         return {"ok": False, "error": "No app name provided."}
+    if not new_window and key not in ("terminal", "powershell", "cmd"):
+        existing = _find_matching_windows(key) or _find_matching_windows(raw_name)
+        if existing:
+            _activate_window(existing[0])
+            return {"ok": True, "reused": key, "already_open": True}
     if key == "settings":
         os.startfile(APP_URLS[key])
         return {"ok": True, "launched": key}
@@ -704,6 +712,27 @@ def _close_terminal_app(raw_name: str) -> dict | None:
 
 
 def close_app(raw_name: str) -> dict:
+    raw_low = str(raw_name or "").strip().lower()
+    if raw_low in ("", "current", "active", "this", "app", "window", "application"):
+        own_hwnd = _own_console_hwnd()
+        ancestors = _get_ancestor_pids()
+        all_wins = [w for w in _iter_visible_windows() if not _is_own_terminal(w, own_hwnd, ancestors)]
+        if not all_wins:
+            return {"ok": False, "error": "No open application windows found."}
+        fs_win = next((w for w in all_wins if _is_fullscreen_win(w)), None)
+        if fs_win:
+            return _close_window_obj(fs_win, fs_win.exe or "app")
+        vis = [w for w in all_wins if not w.isMinimized] or all_wins
+        if len(vis) == 1:
+            return _close_window_obj(vis[0], vis[0].exe or "app")
+        wins_info = [{"title": w.title, "app": w.exe} for w in vis[:6]]
+        desc = "; ".join(f"{i + 1}) {item['title']}" for i, item in enumerate(wins_info))
+        return {
+            "ok": False,
+            "needs_clarification": True,
+            "open_windows": wins_info,
+            "error": f"Multiple windows are open ({len(vis)}): {desc}. Ask the user which one to close.",
+        }
     term_res = _close_terminal_app(raw_name)
     if term_res is not None:
         return term_res
@@ -713,6 +742,12 @@ def close_app(raw_name: str) -> dict:
         matches = _find_matching_windows(key)
     if not matches:
         return {"ok": False, "error": f"{key} window is not open."}
+    if key not in ("chrome", "msedge", "firefox", "youtube", "youtube_studio", "whatsapp", "instagram", "gmail", "drive", "chatgpt", "gemini", "github") and matches[0].exe in ("chrome", "msedge", "firefox"):
+        import pyautogui
+        _activate_window(matches[0])
+        time.sleep(0.12)
+        pyautogui.hotkey("ctrl", "w")
+        return {"ok": True, "closed_tab": key, "tabs_closed": 1}
     # Disambiguate when multiple distinct top-level windows match an app (unless exact title was given)
     if len(matches) > 1 and matches[0].title.strip().lower() != str(raw_name or "").strip().lower():
         wins_info = [{"title": w.title, "exe": w.exe} for w in matches[:6]]
@@ -743,12 +778,20 @@ def _resolve_project_dir(target: str, projects: list[dict]) -> str:
 
 
 def open_terminal(target: str, projects: list[dict]) -> dict:
+    t_low = str(target or "home").strip().lower()
+    if t_low in ("", "home", "current", "same", "active", "existing"):
+        own_hwnd = _own_console_hwnd()
+        ancestors = _get_ancestor_pids()
+        terms = [w for w in _iter_visible_windows() if _is_terminal_window(w) and not _is_own_terminal(w, own_hwnd, ancestors)]
+        if terms:
+            _activate_window(terms[0])
+            return {"ok": True, "directory": os.path.expanduser("~"), "reused": True}
     t_norm = _norm(target)
     if t_norm == "powershell":
         return _launch_shell("powershell", raw_name=target)
     folder = _resolve_project_dir(target, projects)
     res = _launch_shell("cmd", folder=folder)
-    return {"ok": res["ok"], "directory": folder, "pid": res.get("pid")}
+    return {"ok": res["ok"], "directory": folder, "pid": res.get("pid"), "reused": False}
 
 
 def project_task(task: str, target: str, projects: list[dict]) -> dict:
@@ -804,17 +847,35 @@ def _find_browser_window():
     return None
 
 
+def _url_site_keyword(url: str) -> str:
+    host = urllib.parse.urlparse(url).netloc.lower()
+    host = re.sub(r"^(www\.|m\.|web\.|mail\.|studio\.|chat\.)", "", host)
+    return host.split(".")[0] if host else ""
+
+
 def open_url(url: str, new_tab: bool = False) -> dict:
     import pyautogui
     w = _find_browser_window()
-    if w and not new_tab:
+    if w:
         _activate_window(w)
         time.sleep(0.18)
         if _is_fullscreen_win(w):
             pyautogui.press("f")
             time.sleep(0.25)
-        pyautogui.hotkey("ctrl", "l")
-        time.sleep(0.1)
+        open_new = new_tab
+        if not open_new:
+            site_kw = _url_site_keyword(url)
+            active_title = _live_title(w._hWnd).lower()
+            blank_tab = not active_title or "new tab" in active_title or active_title in ("google chrome", "microsoft edge", "mozilla firefox")
+            same_site = bool(site_kw and site_kw in active_title)
+            if not blank_tab and not same_site:
+                open_new = True
+        if open_new:
+            pyautogui.hotkey("ctrl", "t")
+            time.sleep(0.12)
+        else:
+            pyautogui.hotkey("ctrl", "l")
+            time.sleep(0.1)
         prev_clip = get_clipboard_text()
         if set_clipboard_text(url):
             pyautogui.hotkey("ctrl", "a")
@@ -827,7 +888,7 @@ def open_url(url: str, new_tab: bool = False) -> dict:
         else:
             pyautogui.write(url, interval=0.005)
             pyautogui.press("enter")
-        return {"ok": True, "url": url, "reused_tab": True}
+        return {"ok": True, "url": url, "reused_tab": not open_new}
     os.startfile(url)
     return {"ok": True, "url": url, "reused_tab": False}
 
@@ -951,6 +1012,8 @@ def _resolve_user_folder(location: str) -> str:
         "desktop": "Desktop",
         "documents": "Documents", "docs": "Documents",
         "pictures": "Pictures", "photos": "Pictures",
+        "screenshots": os.path.join("Pictures", "Screenshots"),
+        "screenshot": os.path.join("Pictures", "Screenshots"),
         "videos": "Videos", "music": "Music",
     }
     home = os.path.expanduser("~")
@@ -1123,15 +1186,20 @@ def _localsend_cert_pair() -> tuple[str, str] | None:
         return None
 
 
-def _localsend_cert_fingerprint(cert_path: str) -> str:
+def _localsend_cert_fingerprints(cert_path: str) -> tuple[str, str]:
+    import hashlib
     try:
         from cryptography import x509
-        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives import serialization
         with open(cert_path, "rb") as f:
             cert = x509.load_pem_x509_certificate(f.read())
-        return cert.fingerprint(hashes.SHA256()).hex().upper()
+        fp_cert = hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+        fp_spki = hashlib.sha256(
+            cert.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        ).hexdigest()
+        return fp_cert, fp_spki
     except Exception:
-        return ""
+        return "", ""
 
 
 def _localsend_probe_ip(ip: str, timeout: float = 0.35) -> dict | None:
@@ -1187,12 +1255,14 @@ def _localsend_discover(timeout: float = 1.6) -> list[dict]:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.settimeout(0.4)
+        cert_pair = _localsend_cert_pair()
+        fp_cert = _localsend_cert_fingerprints(cert_pair[0])[0] if cert_pair else uuid.uuid4().hex[:16]
         payload = json.dumps({
             "alias": "Aurelius",
-            "version": "2.0",
+            "version": "2.1",
             "deviceModel": "Windows",
             "deviceType": "desktop",
-            "fingerprint": uuid.uuid4().hex[:16],
+            "fingerprint": fp_cert or uuid.uuid4().hex[:16],
             "port": 53317,
             "protocol": "https",
             "download": False,
@@ -1250,16 +1320,34 @@ def _resolve_localsend_file(file_query: str) -> str | None:
     q = (file_query or "").strip()
     if q and os.path.isfile(q):
         return q
-    dl_dir = _resolve_user_folder("downloads")
+    if "screenshot" in q.lower() and _LAST_SCREENSHOT_PATH[0] and os.path.isfile(_LAST_SCREENSHOT_PATH[0]):
+        return _LAST_SCREENSHOT_PATH[0]
+    scan_dirs = [
+        _resolve_user_folder("downloads"),
+        _resolve_user_folder("desktop"),
+        _resolve_user_folder("pictures"),
+        _resolve_user_folder("screenshots"),
+        _resolve_user_folder("documents"),
+    ]
+    all_files: list[str] = []
+    for base in scan_dirs:
+        if not os.path.isdir(base):
+            continue
+        for fname in os.listdir(base):
+            if fname.startswith("."):
+                continue
+            fp = os.path.join(base, fname)
+            if os.path.isfile(fp):
+                all_files.append(fp)
+    if "screenshot" in q.lower():
+        ss = [p for p in all_files if p.lower().endswith((".png", ".jpg", ".jpeg")) and ("screenshot" in p.lower() or "screenshots" in p.lower())]
+        if ss:
+            return max(ss, key=os.path.getmtime)
     if not q or q.lower() in ("latest", "last", "recent", "newest"):
-        if os.path.isdir(dl_dir):
-            files = [os.path.join(dl_dir, f) for f in os.listdir(dl_dir) if not f.startswith(".") and os.path.isfile(os.path.join(dl_dir, f))]
-            if files:
-                return max(files, key=os.path.getmtime)
-        return None
+        return max(all_files, key=os.path.getmtime) if all_files else None
     needle = q.lower()
     matches: list[tuple[float, str]] = []
-    for base in (dl_dir, _resolve_user_folder("desktop"), _resolve_user_folder("documents")):
+    for base in (scan_dirs[0], scan_dirs[1], scan_dirs[4]):
         if not os.path.isdir(base):
             continue
         for root, dirs, files in os.walk(base):
@@ -1351,15 +1439,15 @@ def localsend_send(action: str = "send_file", target_device: str = "", file_quer
         payload_name = os.path.basename(fpath)
 
     cert_pair = _localsend_cert_pair()
-    fp = _localsend_cert_fingerprint(cert_pair[0]) if cert_pair else uuid.uuid4().hex[:16]
+    fp_cert, fp_spki = _localsend_cert_fingerprints(cert_pair[0]) if cert_pair else ("", "")
     base_url = f"{chosen['protocol']}://{chosen['ip']}:{chosen['port']}/api/localsend/v2"
     prep_body = {
         "info": {
             "alias": "Aurelius",
-            "version": "2.2",
+            "version": "2.1",
             "deviceModel": "Windows",
             "deviceType": "desktop",
-            "fingerprint": fp or uuid.uuid4().hex[:16],
+            "fingerprint": fp_cert or uuid.uuid4().hex[:16],
             "port": 53317,
             "protocol": "https",
             "download": False,
@@ -1371,11 +1459,21 @@ def localsend_send(action: str = "send_file", target_device: str = "", file_quer
         if chosen["protocol"] == "https" and cert_pair:
             ckw["cert"] = cert_pair
         with httpx.Client(**ckw) as client:
-            prep = client.post(f"{base_url}/prepare-upload", json=prep_body)
+            prep = None
+            for try_fp in ([fp_cert, fp_spki, fp_cert.upper()] if fp_cert else [uuid.uuid4().hex[:16]]):
+                if not try_fp:
+                    continue
+                prep_body["info"]["fingerprint"] = try_fp
+                prep = client.post(f"{base_url}/prepare-upload", json=prep_body)
+                if prep.status_code in (200, 204):
+                    break
+                if prep.status_code != 403 or "fingerprint" not in (prep.text or "").lower():
+                    break
             if prep.status_code == 204:
                 return {"ok": True, "sent": payload_name, "to": chosen["alias"], "note": "Text delivered."}
             if prep.status_code != 200:
-                return {"ok": False, "error": f"{chosen['alias']} rejected or timed out (HTTP {prep.status_code})."}
+                detail = (prep.text or "").strip()[:160]
+                return {"ok": False, "error": f"{chosen['alias']} rejected or timed out (HTTP {prep.status_code}{': ' + detail if detail else ''})."}
             resp_data = prep.json()
             sid = resp_data.get("sessionId", "")
             tok = (resp_data.get("files") or {}).get(fid, "")
@@ -1621,7 +1719,7 @@ def media_control(action: str, seconds=None, percent=None, yt_history: list | No
     sec = max(5, min(3600, int(seconds))) if isinstance(seconds, (int, float)) else 10
     yt = _find_window("youtube") or _find_window("chrome") or _find_window("edge") or _find_window("firefox") or _find_window("vlc")
     is_yt = bool(yt and "youtube" in (yt.title or "").lower())
-    if act in ("forward", "forward_10s", "backward", "back_10s", "jump_start", "jump_end", "jump_percent", "fullscreen", "mute_tab", "theater", "cinema_mode"):
+    if act in ("forward", "forward_10s", "backward", "back_10s", "jump_start", "jump_end", "jump_percent", "fullscreen", "mute_tab", "theater", "cinema_mode", "volume_up", "volume_down"):
         if not yt:
             return {"ok": False, "error": "No browser or media window is open right now."}
         _activate_window(yt)
@@ -1670,6 +1768,9 @@ def media_control(action: str, seconds=None, percent=None, yt_history: list | No
             if _is_fullscreen_win(yt):
                 return {"ok": True, "action": act}
             return {"ok": False, "error": "Could not activate fullscreen on the video window."}
+        if act in ("volume_up", "volume_down"):
+            pyautogui.press("up" if act == "volume_up" else "down")
+            return {"ok": True, "action": act}
         key = "t" if act in ("theater", "cinema_mode") else "m"
         pyautogui.press(key)
         return {"ok": True, "action": act}
@@ -1758,8 +1859,12 @@ def window_control(action: str, app_name: str = "", second_app: str = "", steps=
             ctypes.windll.user32.PostMessageW(w._hWnd, 0x0319, w._hWnd, 1 << 16)
         elif act == "page_forward":
             ctypes.windll.user32.PostMessageW(w._hWnd, 0x0319, w._hWnd, 2 << 16)
+        if act == "close_tab":
+            if app_name.strip() and app_name.strip().lower() not in ("chrome", "google chrome", "edge", "browser", "google", "tab"):
+                if app_name.strip().lower() not in _live_title(w._hWnd).lower():
+                    return {"ok": False, "error": f"Active tab is not '{app_name}'; switch to that tab first."}
+            pyautogui.hotkey("ctrl", "w")
         elif act == "refresh": pyautogui.hotkey("ctrl", "r")
-        elif act == "close_tab": pyautogui.hotkey("ctrl", "w")
         return {"ok": True, "action": act}
     if act in ("scroll_down", "scroll_up", "scroll_top", "scroll_bottom"):
         w = _find_window(app_name) if app_name.strip() else _find_window("")
@@ -1857,6 +1962,24 @@ def window_control(action: str, app_name: str = "", second_app: str = "", steps=
 
 def bluetooth_control(action: str, device: str = "") -> dict:
     act = action.strip().lower()
+    if act in ("list", "list_devices", "devices", "paired"):
+        ps = (
+            "$devs = Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.FriendlyName -and $_.FriendlyName -notmatch 'Enumerator|Radio|Adapter|Protocol|Transport|Service' } | "
+            "Select-Object FriendlyName, Status; "
+            "$devs | ForEach-Object { ($_.FriendlyName + '|' + $_.Status) }"
+        )
+        res = _run_ps_script(ps, timeout=6)
+        dev_list = []
+        seen = set()
+        for ln in (res.stdout or "").splitlines():
+            if "|" in ln:
+                nm, st = ln.split("|", 1)
+                nm = nm.strip()
+                if nm and nm not in seen:
+                    seen.add(nm)
+                    dev_list.append({"name": nm, "connected": st.strip().upper() == "OK"})
+        return {"ok": True, "devices": dev_list, "connected": [d["name"] for d in dev_list if d["connected"]]}
     if act in ("on", "power_on", "enable", "off", "power_off", "disable"):
         state = "On" if act in ("on", "power_on", "enable") else "Off"
         ps = (
@@ -1944,22 +2067,26 @@ def _set_power_profile(mode: str) -> dict:
     return {"ok": False, "error": f"Power profile '{prof}' is not supported by this Windows power plan."}
 
 
-def system_control(action: str, value=None, mode: str = "", save_to_disk: bool = False) -> dict:
+def system_control(action: str, value=None, mode: str = "", save_to_disk: bool = True) -> dict:
     act = action.strip().lower()
-    step = max(1, min(50, int(value))) if isinstance(value, (int, float)) else 15
+    try:
+        num_val = int(float(str(value).strip())) if value is not None and str(value).strip() != "" else None
+    except Exception:
+        num_val = None
+    step = max(1, min(50, num_val)) if num_val is not None else 15
     if act in ("volume_up", "volume_down", "volume_set", "mute", "unmute"):
         vol = _volume_iface()
         cur = vol.GetMasterVolumeLevelScalar()
         if act == "volume_up": vol.SetMasterVolumeLevelScalar(min(1.0, cur + step / 100.0), None)
         elif act == "volume_down": vol.SetMasterVolumeLevelScalar(max(0.0, cur - step / 100.0), None)
         elif act == "volume_set":
-            pct = max(0, min(100, int(value))) if value is not None else 50
+            pct = max(0, min(100, num_val)) if num_val is not None else 50
             vol.SetMasterVolumeLevelScalar(pct / 100.0, None)
         elif act == "mute": vol.SetMute(1, None)
         elif act == "unmute": vol.SetMute(0, None)
         return {"ok": True, "action": act}
     if act in ("brightness_up", "brightness_down", "brightness_set"):
-        pct = max(0, min(100, int(value))) if (act == "brightness_set" and value is not None) else (70 if act == "brightness_set" else None)
+        pct = max(0, min(100, num_val)) if (act == "brightness_set" and num_val is not None) else (70 if act == "brightness_set" else None)
         ps = (
             f"(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1, {pct})"
             if pct is not None else
@@ -1981,6 +2108,7 @@ def system_control(action: str, value=None, mode: str = "", save_to_disk: bool =
         if save_to_disk:
             fname = f"Screenshot_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
             candidate_dirs = [
+                os.path.join(os.path.expanduser("~"), "Pictures", "Screenshots"),
                 os.path.join(os.path.expanduser("~"), "Pictures"),
                 os.path.join(os.path.expanduser("~"), "Downloads"),
                 os.path.join(os.path.dirname(os.path.abspath(__file__)), "aurelius_data", "screenshots"),
@@ -1992,6 +2120,7 @@ def system_control(action: str, value=None, mode: str = "", save_to_disk: bool =
                     cand_path = os.path.join(target_dir, fname)
                     img.save(cand_path, "PNG")
                     saved = cand_path
+                    _LAST_SCREENSHOT_PATH[0] = cand_path
                     if idx > 0:
                         fallback_note = f"Saved to {target_dir} because Pictures is protected by Windows Controlled Folder Access."
                     break
@@ -2137,8 +2266,8 @@ def duck_other_streams(state: dict) -> None:
             if pid in state:
                 continue
             vol = float(sav.GetMasterVolume())
-            if vol > 0.40:
-                sav.SetMasterVolume(0.35, None)
+            if vol > 0.20:
+                sav.SetMasterVolume(0.15, None)
                 state[pid] = vol
     except Exception:
         pass
