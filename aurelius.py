@@ -200,14 +200,20 @@ def build_system_prompt(history: list[dict[str, str]], speaker_mode: bool = Fals
 _CHIME_WAV_KEEPALIVE = [b""]
 
 
-def _find_duplicate_split(cur_text: str) -> int | None:
-    """Return char index where a repeated confirmation begins, or None."""
+def _find_duplicate_split(cur_text: str, tool_turn: bool = False) -> int | None:
+    """Return char index where a repeated or redundant confirmation begins, or None."""
     fixed = re.sub(r"([a-z0-9.!?।])([A-Z])", r"\1 \2", cur_text)
     parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s*", fixed) if p.strip()]
     if len(parts) >= 2:
         prev_sents = parts[:-1]
         tail = parts[-1]
         tail_words = re.findall(r"[^\W_]+", tail.lower())
+        if tool_turn and len(tail_words) <= 4 and any(
+            w in ("done", "enjoy", "gaya", "diya", "ready", "ok", "okay", "playing", "opened", "closed")
+            for w in tail_words
+        ):
+            idx = fixed.rfind(tail)
+            return idx if idx > 0 else len(cur_text) // 2
         if len(tail_words) >= 2:
             for prev in prev_sents:
                 prev_words = re.findall(r"[^\W_]+", prev.lower())
@@ -1404,6 +1410,11 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                                         break
                                     tool_call = getattr(response, "tool_call", None)
                                     if tool_call and getattr(tool_call, "function_calls", None):
+                                        if out_buffer or model_turn_buf:
+                                            out_buffer.clear()
+                                            model_turn_buf.clear()
+                                            model_speaking[0] = False
+                                            playback_primed[0] = False
                                         tool_called_in_turn = True
                                         suppress_dup = False
                                         turn_audio_bytes = 0
@@ -1453,7 +1464,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                                         model_turn_buf.append(out_tx.text)
                                         if tool_called_in_turn and not suppress_dup:
                                             cur_tx = " ".join("".join(model_turn_buf).split())
-                                            dup_at = _find_duplicate_split(cur_tx)
+                                            dup_at = _find_duplicate_split(cur_tx, tool_turn=True)
                                             if dup_at:
                                                 suppress_dup = True
                                                 queued = sum(len(c) for c in out_buffer)
@@ -1488,12 +1499,13 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
                                                     last_activity[0] = time.monotonic()
                                     if getattr(sc, "turn_complete", False):
                                         model_speaking[0] = False
+                                        was_tool_turn = tool_called_in_turn
                                         tool_called_in_turn = False
                                         suppress_dup = False
                                         turn_audio_bytes = 0
                                         if model_turn_buf:
                                             raw_out = " ".join("".join(model_turn_buf).split()).strip()
-                                            split_at = _find_duplicate_split(raw_out)
+                                            split_at = _find_duplicate_split(raw_out, tool_turn=was_tool_turn)
                                             clean_out = raw_out[:split_at].strip() if split_at else raw_out
                                             logging.info("Aurelius: %s", clean_out)
                                             flush_turn("assistant", model_turn_buf)
