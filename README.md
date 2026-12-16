@@ -5,7 +5,7 @@
 ![Gemini Live](https://img.shields.io/badge/Powered%20by-Gemini%20Live%20API-4285F4?style=flat-square&logo=google&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
 
-Talk to your PC naturally like a phone call—in **English, Hindi, or Hinglish**—for **$0 / ₹0** using Google's free Gemini Live Native Audio API, an **offline low-CPU wake word** (`"Hey Aurelius"` / `"Hi Aurelius"`), and safe local desktop controls for **Linux & Windows**.
+Talk to your PC naturally like a phone call—in **English or Hinglish**—for **$0 / ₹0** using Google's free Gemini Live Native Audio API, an **offline low-CPU wake word** (`"Hey Aurelius"` / `"Hi Aurelius"`), and safe local desktop controls for **Linux & Windows**.
 
 ---
 
