@@ -1081,7 +1081,7 @@ def file_action(action: str, target: str = "", location: str = "downloads", cont
             f.write(str(content or ""))
         return {"ok": True, "action": "create_file", "file": name, "path": dest}
 
-    if act in ("search", "find", "open", "open_file", "read", "read_file"):
+    if act in ("search", "find", "open", "open_file", "read", "read_file", "create_shortcut", "shortcut"):
         needle = (target or "").strip().lower()
         if not needle:
             return {"ok": False, "error": "Provide a file name or keyword."}
@@ -1089,10 +1089,12 @@ def file_action(action: str, target: str = "", location: str = "downloads", cont
             _resolve_user_folder("downloads"),
             _resolve_user_folder("desktop"),
             _resolve_user_folder("documents"),
+            _resolve_user_folder("pictures"),
+            _resolve_user_folder("screenshots"),
         ]
         # Fallback across user folders if not found in the single specified location
         if location.strip():
-            for extra in (_resolve_user_folder("downloads"), _resolve_user_folder("desktop"), _resolve_user_folder("documents")):
+            for extra in (_resolve_user_folder("downloads"), _resolve_user_folder("desktop"), _resolve_user_folder("documents"), _resolve_user_folder("pictures"), _resolve_user_folder("screenshots")):
                 if extra not in search_dirs:
                     search_dirs.append(extra)
         matches: list[tuple[float, str]] = []
@@ -1114,6 +1116,22 @@ def file_action(action: str, target: str = "", location: str = "downloads", cont
         if not matches:
             return {"ok": False, "error": f"No file matching '{target}' found."}
         matches.sort(reverse=True)
+        if act in ("create_shortcut", "shortcut"):
+            chosen = matches[0][1]
+            desk = _resolve_user_folder("desktop")
+            os.makedirs(desk, exist_ok=True)
+            disp = os.path.splitext(os.path.basename(chosen))[0] or "Shortcut"
+            safe_name = re.sub(r'[<>:"/\\|?*]+', "_", disp)
+            lnk_path = os.path.join(desk, f"{safe_name}.lnk")
+            ps = (
+                f"$ws = New-Object -ComObject WScript.Shell; "
+                f"$s = $ws.CreateShortcut('{lnk_path.replace(chr(39), chr(39)*2)}'); "
+                f"$s.TargetPath = '{chosen.replace(chr(39), chr(39)*2)}'; $s.Save()"
+            )
+            r = _run_ps_script(ps, timeout=6)
+            if r.returncode == 0 and os.path.exists(lnk_path):
+                return {"ok": True, "action": "create_shortcut", "shortcut": lnk_path, "target": chosen}
+            return {"ok": False, "error": f"Could not create shortcut for '{os.path.basename(chosen)}'."}
         if act in ("read", "read_file"):
             chosen = matches[0][1]
             if os.path.getsize(chosen) > 512_000:

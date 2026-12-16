@@ -214,18 +214,19 @@ def _find_duplicate_split(cur_text: str) -> int | None:
                 if len(prev_words) < 2:
                     continue
                 if tail_words[:2] == prev_words[:2] or (
-                    len(tail_words) >= 3 and len(set(tail_words) & set(prev_words)) / len(set(tail_words)) >= 0.65
+                    len(tail_words) >= 3 and len(set(tail_words) & set(prev_words)) / len(set(tail_words)) >= 0.60
                 ):
                     idx = fixed.rfind(tail)
                     return idx if idx > 0 else len(cur_text) // 2
 
     # Catch unpunctuated repeats like "Dhruv Rathee ka ... play ho gayaDhruv Rathee ka ..."
     word_matches = list(re.finditer(r"[^\W_]+", fixed))
-    if len(word_matches) >= 6:
+    if len(word_matches) >= 4:
         words = [m.group(0).lower() for m in word_matches]
-        prefix = words[:3]
-        for i in range(3, len(words) - 2):
-            if words[i : i + 3] == prefix:
+        plen = 3 if len(words) >= 6 else 2
+        prefix = words[:plen]
+        for i in range(plen, len(words) - plen + 1):
+            if words[i : i + plen] == prefix:
                 return min(len(cur_text), word_matches[i].start())
     return None
 
@@ -1145,7 +1146,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             ),
             types.FunctionDeclaration(
                 name="file_action",
-                description="Local file/folder helper: list, open_latest, search, open, read_file, create_file, create_folder (never delete files—refuse deletion for safety). location: downloads, desktop, documents, pictures, screenshots, videos, or home.",
+                description="Local file/folder helper: list, open_latest, search, open, read_file, create_file, create_folder, create_shortcut (never delete files—refuse deletion for safety). location: downloads, desktop, documents, pictures, screenshots, videos, or home.",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={

@@ -56,6 +56,13 @@ def _find_app_windows(key: str, wm_class: str) -> list[str]:
         low = line.lower()
         if needle in low or key.lower() in low:
             wids.append(line.split(None, 1)[0])
+    if wids:
+        return wids
+    for w in _list_open_windows():
+        wa = (w.get("app") or "").lower()
+        wt = (w.get("title") or "").lower()
+        if needle == wa or key.lower() == wa or needle in wa or needle in wt:
+            wids.append(w["wid"])
     return wids
 
 
@@ -1342,6 +1349,34 @@ def file_action(action: str, target: str = "", location: str = "downloads", cont
     if act == "search":
         matches.sort(key=lambda p: os.path.getmtime(p), reverse=True)
         return {"ok": True, "location": base, "matches": [os.path.basename(p) for p in matches[:12]]}
+
+    if not matches and q_low and act in ("open", "read", "read_file", "create_shortcut", "shortcut"):
+        for loc in ("downloads", "desktop", "documents", "pictures", "screenshots", "videos"):
+            alt = _resolve_user_folder(loc)
+            if alt == base or not os.path.isdir(alt):
+                continue
+            for name in os.listdir(alt):
+                if not name.startswith(".") and q_low in name.lower():
+                    matches.append(os.path.join(alt, name))
+
+    if act in ("create_shortcut", "shortcut"):
+        if not q:
+            return {"ok": False, "error": "Provide file, folder, or app name for shortcut."}
+        desk = _resolve_user_folder("desktop")
+        os.makedirs(desk, exist_ok=True)
+        target_path = matches[0] if matches else (q if os.path.exists(q) else "")
+        if not target_path:
+            return {"ok": False, "error": f"Could not find '{q}' to create a Desktop shortcut."}
+        disp = os.path.splitext(os.path.basename(target_path))[0] or "Shortcut"
+        safe_name = re.sub(r'[<>:"/\\|?*]', "_", disp)
+        sc_path = os.path.join(desk, f"{safe_name}.desktop")
+        with open(sc_path, "w", encoding="utf-8") as f:
+            f.write(
+                f"[Desktop Entry]\nType=Application\nName={disp}\n"
+                f'Exec=xdg-open "{target_path}"\nIcon={"folder" if os.path.isdir(target_path) else "text-x-generic"}\nTerminal=false\n'
+            )
+        os.chmod(sc_path, 0o755)
+        return {"ok": True, "action": "create_shortcut", "shortcut": sc_path, "target": target_path}
 
     if act in ("open_latest", "latest"):
         files_only = [os.path.join(base, name) for name in os.listdir(base) if not name.startswith(".") and os.path.isfile(os.path.join(base, name))]
