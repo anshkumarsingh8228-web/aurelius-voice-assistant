@@ -97,7 +97,7 @@ BASE_SYSTEM_PROMPT = (
     "open_terminal (never pass open_terminal to window_control) reuses an open terminal for 'home'/'current'/'existing' or opens a new one when requested; NEVER call open_terminal/open_app when user refers to focusing an already-open window ('upar lao', 'samne lao', 'switch karo' = window_control(focus)); "
     "window_control(page_back) for plain 'back karo', window_control(split_screen, app_name=LEFT_app, second_app=RIGHT_app) auto-opens both apps (always put left window in app_name and right window in second_app!), window_control(tile_left/tile_right, app_name=...) ALWAYS needs app_name (NEVER call tile_left/tile_right with empty app_name, and NEVER call open_app/open_web before split_screen or tile_left/tile_right), window_control(scroll_down/scroll_up, app_name=...) works in any active or named app (always pass app_name when user names a window like PowerShell/YouTube), window_control(list_open) lists open windows, media_control(backward/forward) ONLY for timed seek ('10s piche'), media_control(previous) for 'pichhla video'; "
     "open_web(site='youtube', query_or_url='home') for YouTube homepage ('home page pe jao/wapas aao'—NEVER pass empty ''), open_web(site='youtube', query_or_url=...) for YouTube search, open_web(site='microsoft_store', query_or_url=...) for searching inside Microsoft Store, open_web(site='<app_name>', query_or_url=...) to search inside any open/installed app (Spotify, Files, VS Code, WhatsApp, etc.), ui_action(action='click', app_name=..., target=...) to click a button/tab/item inside any open app (or action='list_elements' first if unsure), play_youtube for playing a video/creator-latest (when user asks to open YouTube AND play/search a video, call ONLY play_youtube or open_web search—NEVER call open_web(home) before play_youtube); "
-    "type_text uses Roman/English letters only (never Devanagari; pass '\\n' for Enter ONLY when user explicitly says to press Enter/run/send—NEVER append '\\n' when pasting plain text/notes); when user asks to paste/write a summary or noticed problems into terminal/editor, summarize concisely in plain English/Roman text and call type_text directly (never refuse); brightness_set and volume_set accept 0 to 100 ('zero'=0, 'full'=100—execute directly without asking); set_timer/set_alarm/set_reminder support Hinglish times; when user says 'alarm band karo' / 'timer band karo' / 'stop alarm', call alarm_control(action='stop') directly FIRST (never call list first when stopping, and never assume no alarm is ringing); end_call only on goodbye ('bye', 'so jao')."
+    "type_text uses Roman/English letters only (never Devanagari; set press_enter=false by default—ONLY set press_enter=true when user explicitly says 'send', 'run', or 'press enter'; NEVER press enter when pasting/typing plain text or notes); when user asks to paste/write a summary or noticed problems into terminal/editor, summarize concisely in plain English/Roman text and call type_text directly (never refuse); brightness_set and volume_set accept 0 to 100 ('zero'=0, 'full'=100—execute directly without asking); set_timer/set_alarm/set_reminder support Hinglish times; when user says 'alarm band karo' / 'timer band karo' / 'stop alarm', call alarm_control(action='stop') directly FIRST (never call list first when stopping, and never assume no alarm is ringing); end_call only on goodbye ('bye', 'so jao')."
 )
 
 YT_HISTORY: list[tuple[str, str]] = []
@@ -831,7 +831,7 @@ def execute_tool(name: str, args: dict) -> dict:
         if name == "set_reminder":
             return set_reminder(str(args.get("datetime_str", "")), str(args.get("message", "")))
         if name == "type_text":
-            return plat.paste_text(str(args.get("text", "")))
+            return plat.paste_text(str(args.get("text", "")), bool(args.get("press_enter", False)))
         if name == "open_copied_link":
             return open_copied_link()
         if name == "read_clipboard":
@@ -1129,10 +1129,13 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             ),
             types.FunctionDeclaration(
                 name="type_text",
-                description="Type/insert spoken text in Roman/English letters only (never Devanagari) directly into whatever window is focused, or pass '\\n' to press Enter (append '\\n' to submit a command; works in terminals too; never call open_terminal/open_app).",
+                description="Paste/type spoken text in Roman/English letters only (never Devanagari) into the focused window. Keep press_enter=false unless user explicitly says to send, run, or press Enter.",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
-                    properties={"text": types.Schema(type=types.Type.STRING)},
+                    properties={
+                        "text": types.Schema(type=types.Type.STRING),
+                        "press_enter": types.Schema(type=types.Type.BOOLEAN, description="Set true ONLY if user explicitly says send, run, or press Enter; otherwise false."),
+                    },
                     required=["text"],
                 ),
             ),

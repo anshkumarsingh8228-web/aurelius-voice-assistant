@@ -1097,16 +1097,15 @@ def set_clipboard_text(text: str) -> bool:
     return False
 
 
-def paste_text(text: str) -> dict:
+def paste_text(text: str, press_enter: bool = False) -> dict:
     env = _gui_env()
     raw = str(text or "")
     if raw in ("\n", "\r", "\r\n", "\\n") or raw.strip().lower() in ("enter", "return"):
         subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], env=env, timeout=2.0)
         return {"ok": True, "pressed": "enter"}
     if raw.endswith("\\n"):
-        raw = raw[:-2] + "\n"
-    press_enter = raw.endswith("\n") or raw.endswith("\r")
-    clean = raw.strip()
+        raw = raw[:-2]
+    clean = raw.rstrip("\r\n").strip()
     if not clean:
         return {"ok": False, "error": "No text provided to type."}
     prev_clip = get_clipboard_text()

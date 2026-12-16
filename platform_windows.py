@@ -2416,7 +2416,7 @@ def _send_unicode_text(text: str) -> bool:
     return sent == len(events)
 
 
-def paste_text(text: str) -> dict:
+def paste_text(text: str, press_enter: bool = False) -> dict:
     import pyautogui
     import win32gui
     raw = str(text or "")
@@ -2424,9 +2424,8 @@ def paste_text(text: str) -> dict:
         pyautogui.press("enter")
         return {"ok": True, "pressed": "enter"}
     if raw.endswith("\\n"):
-        raw = raw[:-2] + "\n"
-    press_enter = raw.endswith("\n") or raw.endswith("\r")
-    clean = raw.strip()
+        raw = raw[:-2]
+    clean = raw.rstrip("\r\n").strip()
     if not clean:
         return {"ok": False, "error": "No text provided to type."}
     if len(clean) <= 300 and _send_unicode_text(clean + ("\n" if press_enter else "")):
