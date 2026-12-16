@@ -988,41 +988,87 @@ def is_headphone_output() -> bool:
         return False
 
 
+_DUCK_STATE_FILE = os.path.expanduser("~/.cache/aurelius-ducked.json")
+
+
+def _list_sink_inputs() -> list[tuple[str, str, str, int | None]]:
+    res = subprocess.run(["pactl", "list", "sink-inputs"], capture_output=True, text=True, timeout=0.8)
+    cur_id, cur_vol, cur_app, cur_node, entries = None, None, "", "", []
+    for line in (res.stdout or "").splitlines():
+        s = line.strip()
+        if s.startswith("Sink Input #"):
+            if cur_id:
+                entries.append((cur_id, cur_app, cur_node, cur_vol))
+            cur_id, cur_vol, cur_app, cur_node = s.split("#", 1)[1].strip(), None, "", ""
+        elif s.startswith("Volume:") and cur_vol is None:
+            m = re.search(r"(\d+)%", s)
+            if m:
+                cur_vol = int(m.group(1))
+        elif s.startswith("application.name = "):
+            cur_app = s.split("=", 1)[1].strip().strip('"')
+        elif s.startswith("node.name = "):
+            cur_node = s.split("=", 1)[1].strip().strip('"')
+    if cur_id:
+        entries.append((cur_id, cur_app, cur_node, cur_vol))
+    return entries
+
+
 def duck_other_streams(state: dict) -> None:
     try:
-        res = subprocess.run(["pactl", "list", "sink-inputs"], capture_output=True, text=True, timeout=0.8)
-        cur_id, cur_vol, cur_app, entries = None, None, "", []
-        for line in (res.stdout or "").splitlines():
-            s = line.strip()
-            if s.startswith("Sink Input #"):
-                if cur_id:
-                    entries.append((cur_id, cur_app, cur_vol))
-                cur_id, cur_vol, cur_app = s.split("#", 1)[1].strip(), None, ""
-            elif s.startswith("Volume:") and cur_vol is None:
-                m = re.search(r"(\d+)%", s)
-                if m:
-                    cur_vol = int(m.group(1))
-            elif s.startswith("application.name = "):
-                cur_app = s.split("=", 1)[1].strip().strip('"')
-        if cur_id:
-            entries.append((cur_id, cur_app, cur_vol))
-        for sid, app, vol in entries:
-            if sid in state or "python3" in app.lower() or "echo-cancel" in app.lower():
+        for sid, app_name, node_name, vol in _list_sink_inputs():
+            ident = f"{app_name} {node_name}".lower()
+            if sid in state or "python3" in ident or "echo-cancel" in ident:
                 continue
             if vol is not None and vol > 20:
                 if subprocess.run(["pactl", "set-sink-input-volume", sid, "15%"], capture_output=True, timeout=0.6).returncode == 0:
-                    state[sid] = f"{vol}%"
+                    state[sid] = {"vol": f"{vol}%", "app": app_name}
+        if state:
+            os.makedirs(os.path.dirname(_DUCK_STATE_FILE), exist_ok=True)
+            with open(_DUCK_STATE_FILE, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
     except Exception:
         pass
 
 
 def restore_ducked_streams(state: dict) -> None:
-    for sid, orig in list(state.items()):
+    items = dict(state or {})
+    if not items and os.path.exists(_DUCK_STATE_FILE):
         try:
-            subprocess.run(["pactl", "set-sink-input-volume", sid, orig], capture_output=True, timeout=0.6)
+            with open(_DUCK_STATE_FILE, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                items = loaded
+        except Exception:
+            items = {}
+
+    missing_apps: dict[str, str] = {}
+    for sid, info in items.items():
+        orig = info.get("vol") if isinstance(info, dict) else str(info)
+        app_name = info.get("app", "") if isinstance(info, dict) else ""
+        if not orig:
+            continue
+        try:
+            r = subprocess.run(["pactl", "set-sink-input-volume", sid, orig], capture_output=True, timeout=0.6)
+            if r.returncode != 0 and app_name:
+                missing_apps[app_name] = orig
+        except Exception:
+            if app_name:
+                missing_apps[app_name] = orig
+
+    if missing_apps:
+        try:
+            for sid, app_name, _node, vol in _list_sink_inputs():
+                if app_name in missing_apps and (vol is None or vol <= 20):
+                    subprocess.run(["pactl", "set-sink-input-volume", sid, missing_apps[app_name]], capture_output=True, timeout=0.6)
         except Exception:
             pass
+
     state.clear()
+    try:
+        if os.path.exists(_DUCK_STATE_FILE):
+            os.remove(_DUCK_STATE_FILE)
+    except Exception:
+        pass
 
 
 def get_clipboard_text() -> str:

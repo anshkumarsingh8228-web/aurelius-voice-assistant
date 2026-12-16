@@ -1564,6 +1564,7 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, handle_sig)
     signal.signal(signal.SIGINT, handle_sig)
+    plat.restore_ducked_streams({})
     load_saved_alerts()
     threading.Thread(target=_health_monitor_loop, args=(stop_flag,), daemon=True).start()
 
