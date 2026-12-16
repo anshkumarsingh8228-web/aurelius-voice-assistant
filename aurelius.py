@@ -105,7 +105,6 @@ WAKE_GREETINGS = ("hey", "hi")
 WAKE_FOLLOWERS = (
     "aurelius", "aurelio", "aurelia", "cornelius", "delirious",
     "elias", "julius", "or elias", "our elias", "are elias",
-    "or really us", "oh really us", "all really us", "really us",
     "our alias", "or alias", "are alias",
 )
 WAKE_PHRASES = tuple(f"{g} {w}" for g in WAKE_GREETINGS for w in WAKE_FOLLOWERS)
@@ -942,18 +941,12 @@ def wait_for_wake_word(vad: SileroVAD, vosk_rec, stop_flag: list[bool]) -> bool:
                     if _contains_wake_word(vosk_rec.Result()):
                         logging.info("Wake word 'Hey Aurelius' detected!")
                         return True
-                elif _contains_partial_wake_word(vosk_rec.PartialResult()):
-                    logging.info("Wake word 'Hey Aurelius' detected (fast)!")
-                    return True
             elif speech_active:
                 hangover -= 1
                 if vosk_rec.AcceptWaveform(raw):
                     if _contains_wake_word(vosk_rec.Result()):
                         logging.info("Wake word 'Hey Aurelius' detected!")
                         return True
-                elif _contains_partial_wake_word(vosk_rec.PartialResult()):
-                    logging.info("Wake word 'Hey Aurelius' detected (fast)!")
-                    return True
                 if hangover <= 0:
                     if _contains_wake_word(vosk_rec.FinalResult()):
                         logging.info("Wake word 'Hey Aurelius' detected!")
