@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 """Small always-on-top overlay switch for aurelius-voice.service."""
 
-import os
 import subprocess
 
 SERVICE = "aurelius-voice.service"
-DESKTOP_FILES = (
-    os.path.expanduser("~/.local/share/applications/aurelius-toggle.desktop"),
-    os.path.expanduser("~/Desktop/Aurelius-Toggle.desktop"),
-)
 
 
 def is_active() -> bool:
@@ -24,22 +19,7 @@ def is_active() -> bool:
 def set_state(turn_on: bool) -> bool:
     cmd = "start" if turn_on else "stop"
     subprocess.run(["systemctl", "--user", cmd, SERVICE], capture_output=True)
-    active = is_active()
-    icon = "audio-input-microphone" if active else "microphone-sensitivity-muted"
-    for path in DESKTOP_FILES:
-        if os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8") as fh:
-                    lines = fh.readlines()
-                with open(path, "w", encoding="utf-8") as fh:
-                    for ln in lines:
-                        if ln.startswith("Icon="):
-                            fh.write(f"Icon={icon}\n")
-                        else:
-                            fh.write(ln)
-            except Exception:
-                pass
-    return active
+    return is_active()
 
 
 def run_gtk() -> None:
