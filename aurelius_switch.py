@@ -2,6 +2,7 @@
 """Small always-on-top overlay switch for aurelius-voice.service."""
 
 import subprocess
+import threading
 
 SERVICE = "aurelius-voice.service"
 
@@ -52,8 +53,13 @@ def run_gtk() -> None:
     btn_row.pack_start(toggle_btn, True, True, 0)
     btn_row.pack_start(close_btn, True, True, 0)
 
-    def refresh() -> bool:
-        active = is_active()
+    last_state: list[bool | None] = [None]
+    busy = [False]
+
+    def apply_ui(active: bool) -> None:
+        if active == last_state[0]:
+            return
+        last_state[0] = active
         if active:
             status_lbl.set_markup(
                 "<span foreground='#2ecc71' weight='bold' size='large'>● Aurelius: ON</span>\n"
@@ -66,19 +72,35 @@ def run_gtk() -> None:
                 "<span size='small'>Voice assistant stopped</span>"
             )
             toggle_btn.set_label("Turn ON")
+
+    def refresh() -> bool:
+        if not busy[0]:
+            apply_ui(is_active())
         return True
 
     def on_toggle(_btn):
+        if busy[0]:
+            return
+        busy[0] = True
         toggle_btn.set_sensitive(False)
-        set_state(not is_active())
-        refresh()
-        toggle_btn.set_sensitive(True)
+        target = not is_active()
+
+        def worker():
+            active = set_state(target)
+            def done():
+                apply_ui(active)
+                toggle_btn.set_sensitive(True)
+                busy[0] = False
+                return False
+            GLib.idle_add(done)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     toggle_btn.connect("clicked", on_toggle)
     close_btn.connect("clicked", lambda _b: Gtk.main_quit())
     win.connect("destroy", Gtk.main_quit)
 
-    refresh()
+    apply_ui(is_active())
     GLib.timeout_add(1500, refresh)
     win.show_all()
     Gtk.main()
