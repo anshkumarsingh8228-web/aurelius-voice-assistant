@@ -2278,6 +2278,9 @@ def is_headphone_output() -> bool:
         return False
 
 
+_DUCK_STATE_FILE = os.path.join(os.path.expanduser("~"), ".cache", "aurelius-ducked.json")
+
+
 def duck_other_streams(state: dict) -> None:
     try:
         from pycaw.pycaw import AudioUtilities
@@ -2288,40 +2291,91 @@ def duck_other_streams(state: dict) -> None:
             sav = getattr(sess, "SimpleAudioVolume", None)
             if not proc or not sav or proc.pid == my_pid:
                 continue
-            pid = proc.pid
+            pid = str(proc.pid)
             if pid in state:
                 continue
             vol = float(sav.GetMasterVolume())
             if vol > 0.20:
                 sav.SetMasterVolume(0.15, None)
-                state[pid] = vol
+                try:
+                    pname = proc.name()
+                except Exception:
+                    pname = ""
+                state[pid] = {"vol": vol, "name": pname}
+        if state:
+            os.makedirs(os.path.dirname(_DUCK_STATE_FILE), exist_ok=True)
+            with open(_DUCK_STATE_FILE, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
     except Exception:
         pass
 
 
 def restore_ducked_streams(state: dict) -> None:
+    items = dict(state or {})
+    if not items and os.path.exists(_DUCK_STATE_FILE):
+        try:
+            with open(_DUCK_STATE_FILE, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                items = loaded
+        except Exception:
+            items = {}
+    if not items:
+        return
+
+    missing_apps: dict[str, float] = {}
     try:
         from pycaw.pycaw import AudioUtilities
-        if not state:
-            return
         _com_init()
-        by_pid = {}
+        by_pid: dict[str, object] = {}
+        by_name: dict[str, list[object]] = {}
         for sess in AudioUtilities.GetAllSessions():
             proc = getattr(sess, "Process", None)
             sav = getattr(sess, "SimpleAudioVolume", None)
             if proc and sav:
-                by_pid[proc.pid] = sav
-        for pid, orig in list(state.items()):
-            sav = by_pid.get(pid)
+                by_pid[str(proc.pid)] = sav
+                try:
+                    pname = proc.name()
+                except Exception:
+                    pname = ""
+                if pname:
+                    by_name.setdefault(pname, []).append(sav)
+
+        for pid, info in items.items():
+            orig = float(info.get("vol", 1.0)) if isinstance(info, dict) else float(info)
+            pname = info.get("name", "") if isinstance(info, dict) else ""
+            sav = by_pid.get(str(pid))
+            restored = False
             if sav:
                 try:
-                    sav.SetMasterVolume(float(orig), None)
+                    sav.SetMasterVolume(orig, None)
+                    restored = True
                 except Exception:
                     pass
+            if not restored and pname:
+                for alt_sav in by_name.get(pname, []):
+                    try:
+                        if float(alt_sav.GetMasterVolume()) <= 0.20:
+                            alt_sav.SetMasterVolume(orig, None)
+                            restored = True
+                    except Exception:
+                        pass
+                if not restored:
+                    missing_apps[pname] = orig
     except Exception:
         pass
     finally:
         state.clear()
+        try:
+            if missing_apps:
+                os.makedirs(os.path.dirname(_DUCK_STATE_FILE), exist_ok=True)
+                pending = {f"app:{name}": {"vol": vol, "name": name} for name, vol in missing_apps.items()}
+                with open(_DUCK_STATE_FILE, "w", encoding="utf-8") as fh:
+                    json.dump(pending, fh)
+            elif os.path.exists(_DUCK_STATE_FILE):
+                os.remove(_DUCK_STATE_FILE)
+        except Exception:
+            pass
 
 
 def _open_clipboard_retry(retries: int = 6) -> bool:

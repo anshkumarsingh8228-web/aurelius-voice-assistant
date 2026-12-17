@@ -1068,13 +1068,47 @@ def restore_ducked_streams(state: dict) -> None:
         try:
             for sid, app_name, _node, vol in _list_sink_inputs():
                 if app_name in missing_apps and (vol is None or vol <= 20):
-                    subprocess.run(["pactl", "set-sink-input-volume", sid, missing_apps[app_name]], capture_output=True, timeout=0.6)
+                    r = subprocess.run(["pactl", "set-sink-input-volume", sid, missing_apps[app_name]], capture_output=True, timeout=0.6)
+                    if r.returncode == 0:
+                        missing_apps.pop(app_name, None)
+        except Exception:
+            pass
+
+    if missing_apps:
+        try:
+            wp_file = os.path.expanduser("~/.local/state/wireplumber/restore-stream")
+            if os.path.exists(wp_file):
+                with open(wp_file, "r", encoding="utf-8") as fh:
+                    wp_lines = fh.readlines()
+                changed = False
+                for i, line in enumerate(wp_lines):
+                    for app_name, orig in missing_apps.items():
+                        esc = app_name.replace(" ", r"\s")
+                        key = f"Output/Audio:application.name:{esc}:channelVolumes="
+                        if line.startswith(key):
+                            try:
+                                first_v = float(line.split("=", 1)[1].split(";")[0])
+                                pct = float(orig.rstrip("%")) / 100.0
+                                if first_v <= 0.01 and pct > 0.2:
+                                    lin = f"{pct ** 3:.6f}"
+                                    wp_lines[i] = f"{key}{lin};{lin};\n"
+                                    changed = True
+                            except Exception:
+                                pass
+                if changed:
+                    with open(wp_file, "w", encoding="utf-8") as fh:
+                        fh.writelines(wp_lines)
         except Exception:
             pass
 
     state.clear()
     try:
-        if os.path.exists(_DUCK_STATE_FILE):
+        if missing_apps:
+            os.makedirs(os.path.dirname(_DUCK_STATE_FILE), exist_ok=True)
+            pending = {f"app:{app}": {"vol": vol, "app": app} for app, vol in missing_apps.items()}
+            with open(_DUCK_STATE_FILE, "w", encoding="utf-8") as fh:
+                json.dump(pending, fh)
+        elif os.path.exists(_DUCK_STATE_FILE):
             os.remove(_DUCK_STATE_FILE)
     except Exception:
         pass
