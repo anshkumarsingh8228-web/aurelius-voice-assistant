@@ -27,6 +27,20 @@ import xml.etree.ElementTree as ET
 import httpx
 import numpy as np
 import onnxruntime as ort
+
+if sys.platform != "win32" and "ALSA_CONFIG_PATH" not in os.environ and (
+    os.path.isfile("/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_pipewire.so")
+    or os.path.isfile("/usr/share/alsa/alsa.conf.d/99-pipewire-default.conf")
+):
+    try:
+        _alsa_cfg = os.path.expanduser("~/.cache/aurelius-alsa.conf")
+        os.makedirs(os.path.dirname(_alsa_cfg), exist_ok=True)
+        with open(_alsa_cfg, "w", encoding="utf-8") as _fh:
+            _fh.write('pcm.!default {\n    type pipewire\n    playback_node "-1"\n    capture_node "-1"\n}\nctl.!default {\n    type pipewire\n}\n')
+        os.environ["ALSA_CONFIG_PATH"] = _alsa_cfg
+    except Exception:
+        pass
+
 import sounddevice as sd
 import vosk
 
