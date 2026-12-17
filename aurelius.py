@@ -1092,7 +1092,7 @@ async def run_live_session(api_key: str, vad: SileroVAD, stop_flag: list[bool]) 
             ),
             types.FunctionDeclaration(
                 name="system_control",
-                description="System actions: volume_up, volume_down, volume_set, mute (ENTIRE system—only when asked 'system mute', NOT for YouTube), unmute, brightness_up, brightness_down, brightness_set, power_profile (mode), hotspot_on, hotspot_off, screenshot (save_to_disk=true to also save file), startup_on (auto-start Aurelius on login/boot), startup_off, startup_status, lock_screen, sleep, hibernate, health_status (RAM & temperature).",
+                description="System actions: volume_up, volume_down, volume_set, mute (ENTIRE system—only when asked 'system mute', NOT for YouTube), unmute, brightness_up, brightness_down, brightness_set, power_profile (mode), hotspot_on, hotspot_off, screenshot (save_to_disk=true to also save file), startup_on (auto-start Aurelius on login/boot), startup_off, startup_status, screen_off, screen_on, lock_screen, sleep, hibernate, health_status (RAM & temperature).",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={

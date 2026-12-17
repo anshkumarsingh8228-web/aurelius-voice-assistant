@@ -2189,6 +2189,14 @@ def system_control(action: str, value=None, mode: str = "", save_to_disk: bool =
         return startup_control("off")
     if act == "startup_status":
         return startup_control("status")
+    if act == "screen_off":
+        ctypes.windll.user32.SendNotifyMessageW(0xFFFF, 0x0112, 0xF170, 2)
+        return {"ok": True, "action": act}
+    if act == "screen_on":
+        ctypes.windll.kernel32.SetThreadExecutionState(0x00000002)
+        ctypes.windll.user32.SendNotifyMessageW(0xFFFF, 0x0112, 0xF170, -1)
+        ctypes.windll.user32.mouse_event(1, 0, 0, 0, 0)
+        return {"ok": True, "action": act}
     if act == "lock_screen":
         ctypes.windll.user32.LockWorkStation()
         return {"ok": True, "action": act}

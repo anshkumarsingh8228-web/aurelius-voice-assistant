@@ -899,6 +899,15 @@ def system_control(action: str, value=None, mode: str = "", save_to_disk: bool =
         if op.returncode == 0:
             return {"ok": True, "action": "hotspot_off"}
         return {"ok": False, "error": (op.stderr or op.stdout or "Hotspot is not active.").strip()}
+    if act in ("screen_off", "screen_on"):
+        if not shutil.which("xset"):
+            return {"ok": False, "error": "xset is not installed for display power control."}
+        dpms_mode = "off" if act == "screen_off" else "on"
+        op = subprocess.run(["xset", "dpms", "force", dpms_mode], env=_gui_env(), capture_output=True, text=True, timeout=5)
+        if op.returncode != 0:
+            err = (op.stderr or op.stdout or "Display power control failed (may be unsupported on Wayland).").strip()
+            return {"ok": False, "error": err}
+        return {"ok": True, "action": act}
     if act == "lock_screen":
         for cmd in (["loginctl", "lock-session"], ["cinnamon-screensaver-command", "-l"], ["xdg-screensaver", "lock"]):
             if shutil.which(cmd[0]):
