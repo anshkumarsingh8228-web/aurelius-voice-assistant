@@ -172,15 +172,15 @@ WantedBy=default.target
 EOF
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
+    chmod +x "$DIR/aurelius_switch.py"
     APP_DIR="$HOME/.local/share/applications"
     mkdir -p "$APP_DIR"
-    TOGGLE_CMD='bash -c '\''if systemctl --user is-active --quiet aurelius-voice.service; then systemctl --user stop aurelius-voice.service && command -v notify-send >/dev/null && notify-send -a Aurelius "Aurelius" "Stopped (OFF)"; else systemctl --user start aurelius-voice.service && command -v notify-send >/dev/null && notify-send -a Aurelius "Aurelius" "Started (ON) - Say Hey Aurelius"; fi'\'''
     cat <<EOF > "$APP_DIR/aurelius-toggle.desktop"
 [Desktop Entry]
 Type=Application
 Name=Toggle Aurelius
-Comment=Turn Aurelius voice assistant ON or OFF
-Exec=$TOGGLE_CMD
+Comment=Open Aurelius ON/OFF control overlay
+Exec=/usr/bin/python3 "$DIR/aurelius_switch.py"
 Icon=audio-input-microphone
 Terminal=false
 Categories=Utility;AudioVideo;
