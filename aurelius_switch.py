@@ -82,14 +82,12 @@ def run_gtk() -> None:
         if busy[0]:
             return
         busy[0] = True
-        toggle_btn.set_sensitive(False)
         target = not is_active()
 
         def worker():
             active = set_state(target)
             def done():
                 apply_ui(active)
-                toggle_btn.set_sensitive(True)
                 busy[0] = False
                 return False
             GLib.idle_add(done)

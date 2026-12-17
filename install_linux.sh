@@ -174,15 +174,18 @@ EOF
 if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
     chmod +x "$DIR/aurelius_switch.py"
     APP_DIR="$HOME/.local/share/applications"
-    mkdir -p "$APP_DIR"
+    ICON_DIR="$HOME/.local/share/icons"
+    mkdir -p "$APP_DIR" "$ICON_DIR"
+    cp "$DIR/aurelius.svg" "$ICON_DIR/aurelius.svg"
     cat <<EOF > "$APP_DIR/aurelius-toggle.desktop"
 [Desktop Entry]
 Type=Application
 Name=Toggle Aurelius
 Comment=Open Aurelius ON/OFF control overlay
 Exec=/usr/bin/python3 "$DIR/aurelius_switch.py"
-Icon=audio-input-microphone
+Icon=$ICON_DIR/aurelius.svg
 Terminal=false
+StartupNotify=false
 Categories=Utility;AudioVideo;
 EOF
     chmod +x "$APP_DIR/aurelius-toggle.desktop"
