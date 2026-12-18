@@ -18,8 +18,8 @@ def is_active() -> bool:
 
 
 def set_state(turn_on: bool) -> bool:
-    cmd = "start" if turn_on else "stop"
-    subprocess.run(["systemctl", "--user", cmd, SERVICE], capture_output=True)
+    cmd = "enable" if turn_on else "disable"
+    subprocess.run(["systemctl", "--user", cmd, "--now", SERVICE], capture_output=True)
     return is_active()
 
 
